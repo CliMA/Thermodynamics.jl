@@ -46,7 +46,6 @@ jobs:
       - run: julia --color=yes -e 'using Pkg; Pkg.Registry.update()'
       - uses: julia-actions/julia-downgrade-compat@v2
         with:
-          skip: Random
           julia_version: ${{ matrix.version }}
           mode: 'forcedeps'
       - uses: julia-actions/julia-buildpkg@latest
