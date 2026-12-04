@@ -22,16 +22,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        package:
-          - 'ClimaAtmos.jl'
+        package: # ClimaAtmos.jl and ClimaLand.jl are tested by their own jobs below
           - 'ClimaCoupler.jl'
-          - 'ClimaLand.jl'
           - 'KinematicDriver.jl'
     steps:
       - uses: actions/checkout@v7
       - uses: julia-actions/setup-julia@v3
         with:
-          version: '1.10'
+          version: '1.13'
       - uses: julia-actions/cache@v3
       - uses: julia-actions/julia-buildpkg@v1
       - uses: actions/checkout@v7
@@ -42,3 +40,13 @@ jobs:
           julia --color=yes --project=${{ matrix.package }} -e 'using Pkg; Pkg.instantiate()'
           julia --color=yes --project=${{ matrix.package }} -e 'using Pkg; Pkg.develop(; path = ".")'
           julia --color=yes --project=${{ matrix.package }} -e 'using Pkg; Pkg.test()'
+
+  # The ClimaAtmos and ClimaLand test groups, run with their `main` branch and
+  # this checkout of Thermodynamics, one job per test group.
+  climaatmos:
+    name: downstream ClimaAtmos.jl
+    uses: CliMA/ClimaAtmos.jl/.github/workflows/test-groups.yml@main
+
+  climaland:
+    name: downstream ClimaLand.jl
+    uses: CliMA/ClimaLand.jl/.github/workflows/test-groups.yml@main
