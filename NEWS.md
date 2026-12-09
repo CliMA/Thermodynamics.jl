@@ -1,7 +1,7 @@
 Thermodynamics.jl Release Notes
 ========================
 
-main
+v1.5.0
 --------
 
 - ![][badge-✨feature/enhancement] Add `q_vap_saturation_seawater`, the saturation
