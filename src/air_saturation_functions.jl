@@ -422,6 +422,29 @@ The saturation specific humidity.
 end
 
 """
+    q_vap_saturation_seawater(param_set, T, ρ)
+
+The saturation specific humidity over seawater.
+
+# Arguments
+ - `param_set`: thermodynamics parameter set, see [`Thermodynamics`](@ref)
+ - `T`: temperature [K]
+ - `ρ`: (moist-)air density [kg/m³]
+
+# Returns
+ - `q_v^*`: saturation specific humidity [kg/kg]
+
+By Raoult's law, the saturation vapor pressure over seawater is that over liquid water
+times the mole fraction of water in seawater.
+"""
+@inline function q_vap_saturation_seawater(param_set::APS, T, ρ)
+    p_v_sat =
+        TP.mole_fraction_of_water_in_seawater(param_set) *
+        saturation_vapor_pressure(param_set, T, Liquid())
+    return q_vap_from_p_vap(param_set, T, ρ, p_v_sat)
+end
+
+"""
     q_vap_saturation_from_pressure(param_set, q_tot, p, T)
     q_vap_saturation_from_pressure(param_set, q_tot, p, T, q_liq, q_ice)
 

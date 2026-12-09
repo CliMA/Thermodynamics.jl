@@ -60,6 +60,7 @@ Defined with `ClimaParams.@params`, which moves field values into type parameter
 - `grav`: gravitational acceleration [m/s²].
 - `pow_icenuc`: exponent for power-law ice nucleation fraction [-].
 - `q_min`: minimum condensate threshold for `has_condensate` [kg/kg].
+- `mole_fraction_of_water_in_seawater`: mole fraction of water in seawater [-].
 
 # Examples
 ```julia
@@ -109,6 +110,7 @@ param_set = TP.ThermodynamicsParameters(toml_dict)
     grav::FT
     pow_icenuc::FT
     q_min::FT
+    mole_fraction_of_water_in_seawater::FT
 end
 
 ThermodynamicsParameters(::Type{FT}) where {FT <: Real} =
@@ -142,6 +144,7 @@ function ThermodynamicsParameters(toml_dict::CP.ParamDict{FT}) where {FT}
         :gravitational_acceleration => :grav,
         :temperature_homogenous_nucleation => :T_icenuc,
         :specific_humidity_minimum => :q_min,
+        :mole_fraction_of_water_in_seawater => :mole_fraction_of_water_in_seawater,
     )
     parameters = CP.get_parameter_values(toml_dict, name_map, "Thermodynamics")
     return ThermodynamicsParameters{FT}(; parameters...)

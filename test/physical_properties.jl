@@ -55,6 +55,10 @@ Two kinds of test live here:
             T_cold = FT(250)
             q_sat_liq = TD.q_vap_saturation(param_set, T_cold, ρ, TD.Liquid())
             @test TD.supersaturation(param_set, q_sat_liq, ρ, T_cold, TD.Ice()) > 0
+            # Air saturated over seawater is subsaturated over pure water by 1 - x_w
+            q_sat_sea = TD.q_vap_saturation_seawater(param_set, T, ρ)
+            x_w = TP.mole_fraction_of_water_in_seawater(param_set)
+            @test TD.supersaturation(param_set, q_sat_sea, ρ, T, TD.Liquid()) ≈ x_w - 1
             # The five-argument form agrees when handed the same saturation vapor pressure
             p_v_sat = TD.saturation_vapor_pressure(param_set, T, TD.Liquid())
             @test TD.supersaturation(param_set, q_sat, ρ, T, p_v_sat) ≈
