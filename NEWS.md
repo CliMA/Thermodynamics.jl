@@ -1,6 +1,13 @@
 Thermodynamics.jl Release Notes
 ========================
 
+v1.5.0
+--------
+
+- ![][badge-✨feature/enhancement] Add `q_vap_saturation_seawater`, the saturation
+  specific humidity over seawater, and the parameter `mole_fraction_of_water_in_seawater`
+  it uses (Raoult's law). Requires ClimaParams 1.3.15 or later.
+
 v1.4.0
 --------
 
