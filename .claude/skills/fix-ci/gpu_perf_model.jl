@@ -9,19 +9,26 @@ multiprocessor (SM), fed with LLVM IR (device-free, e.g. from
     K = parse_llvm(device_ir(kernel, Tuple{CuDeviceVector{Float32, 1}}))  # or parse_sass
     p = simulate(K; device = :sm_80, threads = 256, blocks = 4096, regs = 32,
                  hits = (l1 = 0.0, l2 = 0.5, dram = 0.5), trips = Dict("L25" => 63))
-    p.time_us, p.binding, p.stalls            # `display(p)` prints the report
+    p.time_us, p.binding, p.stalls, p.warp_cpi  # `display(p)` prints the report
 
 # Model
-- All resident warps run the same dynamic block trace (uniform control flow),
-  except that a branch of the thread index against run-time sizes outside loops
-  (a thread-range split, e.g. vertex threads, then face threads) sends whole blocks
-  down each side in proportion (`Kernel.splits`, 8 block traces), a lane test
-  that splits the lanes of every warp runs both sides (SIMT divergence; they
-  reconverge at the immediate post-dominator, `Kernel.merges`), and a lane test
-  that sends the warps of a block different ways (e.g. lane 0 of each group of
-  64 threads) gives each warp its own trace (`Kernel.wsplit`: its side, or both
-  sides where its lanes split). On a divergent side with at most half the
-  lanes active, only those lanes move data (`Kernel.lanes`).
+- All resident warps run the same dynamic block trace (uniform control flow; with
+  `diverge = true` both sides of the data-dependent branches that `conds`/`probs` leave
+  unset, with `diverge = g` lanes that agree in g independent groups: one side alone when
+  all groups take it, else both; these sides rejoin at the immediate post-dominator over
+  the edges that can run, `Kernel.dmerges`, a later side joins the blocks that the first
+  side ran, and a loop that a side enters runs all its trips), except that a branch of
+  the thread index against run-time sizes outside loops (a thread-range split, e.g.
+  vertex threads, then face threads) sends whole blocks down each side in proportion
+  (`Kernel.splits`, 8 block traces), a lane test that splits the lanes of every warp
+  runs both sides (SIMT divergence; they reconverge at the immediate post-dominator,
+  `Kernel.merges`), and a lane test that sends the warps of a block different ways (e.g.
+  lane 0 of each group of 64 threads) gives each warp its own trace (`Kernel.wsplit`:
+  its side, or both sides where its lanes split). On a divergent side with at most half
+  the lanes active, only those lanes move data (`Kernel.lanes`). A phi that merges forward
+  paths takes each lane's incoming value (ClimaCore's `phi i1 [true, ..], [false, ..]`
+  flags of the levels a lane holds), so a branch on it is a lane test; a lane's path
+  through an unknown branch whose other side ends the kernel (a bounds check) continues.
 - A call of a device function that LLVM did not inline (a separate `define`; in
   SASS a `CALL` of a subroutine or of another function in the text) is stepped
   into: the call site runs the callee's ops, memory traffic and loops, with its
@@ -32,17 +39,30 @@ multiprocessor (SM), fed with LLVM IR (device-free, e.g. from
   induction variables, else `default_trip`, which `loops = :few | :short | :long`
   sets to 4 | 16 | 64 source iterations (an unrolled loop's header runs that over its
   unroll factor, a remainder loop below the factor); `loops` also caps an inferred
-  bound that the loop can leave early on computed data); a loop tested at its top
-  runs its body one time fewer); a loop-carried value is ready
+  bound that the loop can leave early on computed data; a loop that `trips` does not
+  name and whose exits all have probabilities in `probs` or `conds`, e.g. from measured
+  branch counts, runs 1 / P(exit per iteration)); a loop tested at its top
+  runs its body one time fewer). Loops are found over the edges that can run (an edge
+  of static probability 0, into a slow, trap or `unreachable` path, belongs to no loop,
+  so out-of-line code that branches back into a loop leaves it reducible). A loop-carried
+  value is ready
   when the previous iteration produced it, so a serial recurrence (and a load
   issued in order behind it) costs its latency per trip; other branches follow `conds`
   (P(true) per branch predicate), `probs`, `!prof` weights, 0 for edges into
   `unreachable` paths, entry and extent guards outside the loops enter the side
-  that does work (or leads into a loop), else uniform, by error diffusion.
+  that does work (or leads into a loop; of two loops, the one that the other side
+  skips), else uniform, by error diffusion.
 - Each scheduler (SM partition) issues ≤ 1 instruction per cycle, in order
   per warp (greedy-then-oldest across warps), once the operands are ready and
   a pipe is free; the pipe stays busy `32 × schedulers / rate` cycles (`rate`
-  = results/clk/SM) and the result is ready after the dependent latency.
+  = results/clk/SM) and the result is ready after the dependent latency. In
+  SASS, an op guarded by a predicate (a conditional branch, `@P0 IADD3`) reads
+  it `lat.guard` cycles after its producer issued (sm_80: 14, where an operand
+  use such as `SEL` takes the producer's 4), and the op after a `BSYNC` issues
+  `lat.sync` cycles after it (sm_80: 10; Nsight Compute's measured costs of
+  predication and reconvergence, since control words are not read).
+  `p.warp_cpi` splits each warp's cycles between issues by what it waited for
+  (Nsight Compute's warp-state statistics: `:issue` is selected).
 - SM-wide units: `:lsu` (L1/shared data path, busy bytes/bandwidth per warp
   access, at least one cycle per L1 bank pass (`Kernel.waves`: the 32 banks of
   shared memory; words of different lines in one bank serialize, and a pass
@@ -63,17 +83,30 @@ multiprocessor (SM), fed with LLVM IR (device-free, e.g. from
   with `inner_extent = 1` a phi that merges forward paths takes each lane's
   incoming value; unknown: coalesced; through a loaded index with `gather =
   :scattered`: a sector per lane); a partially written sector is first read
-  from DRAM. Loads of a module constant table (`Kernel.tables`) hit L1; a load
+  from DRAM, except that on sm_80 L2 combines the partial writes of the warps that
+  complete a sector (`Kernel.combine`: one write of the bytes, no read). Loads of a
+  module constant table (`Kernel.tables`) hit L1; a load
   whose address advances by less than a line per loop iteration (a lane that
   walks an array, e.g. a column's levels) misses once per 128-byte line, and
   one that reads the same address in every iteration
-  once per loop entry (`Kernel.walks`, if the reused lines fit in the L1). An
+  once per loop entry (`Kernel.walks`, if the reused lines fit in the L1). A load
+  that re-reads sectors that earlier loads of the same loop iteration read, by the
+  lanes that reach it (a field that a fused column kernel reads in several stages
+  between barriers, a stencil's neighbor; `Kernel.rereads`), keeps them in L1 when
+  the resident threads' LRU reuse distance (the distinct sectors read in between)
+  fits in the L1 beside the shared memory: no traffic, ready with the earlier
+  load's value and no sooner than an L1 hit (a merge into a miss in flight); else
+  in L2 within half the L2 over all SMs' resident threads. The L1 is what the
+  shared-memory carveout leaves: the driver picks the smallest carveout that
+  holds the resident blocks' shared memory and its reservation (`l1_room`). An
   address that advances by a constant per loop iteration is a pointer the loop
   increments (loop strength reduction).
   L2 and DRAM bandwidth are FIFO queues with
-  a per-SM share whose delay adds to load latency; the DRAM latency beyond L2
-  grows as 1/(1 - u) with the DRAM utilization u, up to the measured loaded
-  value (`loaded`); each global load is served
+  a per-SM share whose delay adds to load latency (both fixed in bytes/s: at a
+  locked `clock_ghz` they move more bytes per SM cycle); under load the DRAM
+  latency is the unloaded one plus `lat.dram_queue` u / (1 - u) at the run's DRAM
+  utilization u (of the achievable bandwidth), at most `lat.dram_loaded` (`loaded`;
+  u and the latency are iterated to their fixed point); each global load is served
   by one level (L1, L2 or DRAM) drawn per warp from the `hits` fractions by
   error diffusion, so a batch of loads waits for its slowest member
   (`hit_levels = false`: the mean latency instead); `cache = :warm` serves the
@@ -87,7 +120,8 @@ multiprocessor (SM), fed with LLVM IR (device-free, e.g. from
   joins the group that clears last, and consumers of that group wait for all
   of it (as ptxas shares barriers between batched loads).
 - `bar.sync` releases a block `BAR` latency after its last warp arrives, so
-  barriers end overlap windows and wait for the slowest warp.
+  barriers end overlap windows and wait for the slowest warp; a warp that exits no
+  longer counts at its block's barriers (sm_70+).
 - A warp fetches its next instruction when the previous one issues, through
   a per-scheduler L0 and a per-SM L1 instruction cache (LRU over lines); a
   miss delays the issue by the line-fill cost (`:no_instruction`); a SASS
@@ -96,25 +130,49 @@ multiprocessor (SM), fed with LLVM IR (device-free, e.g. from
   that they run different code.
 - `spills = true` allocates `regs` registers per thread by the furthest-
   next-use rule and inserts the `STL`/`LDL` traffic (see [`spill`](@ref);
-  `remat = true` recomputes cheap values instead), which hits L1 while the
-  resident threads' spill area (or the SASS stack frame) fits beside the
-  shared memory, else L2 (`local_hits` overrides). `expansion` > 1 charges
+  `remat = true` recomputes cheap values instead). Local memory (the spill
+  area, or the SASS stack frame) hits L1 for the share of the resident
+  threads' footprint that fits beside the shared memory, L2 for the share of
+  the L1 misses that fits in half the L2 beside the other SMs' resident
+  threads, else DRAM (`local_hits` overrides). `expansion` > 1 charges
   extra issue slots per op.
 - A prefetch (`llvm.prefetch`, or inline PTX `prefetch.global.L1|L2`; class
   `PREF`) takes an LSU slot and moves one line per warp from DRAM into L2
   (with probability `hits.dram`) without a result; which later loads hit
   because of it is an input: `load_hits` overrides `hits` per load (by its
   static op index), with the hits-weighted mean latency (no level drawing).
-- Finished blocks are replaced; long grids extrapolate the steady state (and a
-  simulation beyond `SIM_OPS` ops runs 2 and 4 trips of the kernel's outermost
-  loop and extrapolates linearly), and the result is never below any unit's
+- Finished blocks are replaced; long grids extrapolate the steady state, and a
+  simulation beyond `SIM_OPS` ops shortens the kernel's outermost loops, the
+  busiest first, until it fits: all at 2 trips, then each at 4 (6 when lane groups
+  split its branches, whose outcomes repeat every 4 visits) with the others at 2,
+  adding each loop's cost per trip (at least 0) times its remaining runs (sibling
+  loops add; one simulation per loop). The result is never below any unit's
   contention-free busy time. `time_us` is the cycles at `clock_ghz` plus
   `launch_us` per kernel.
 Not modeled: divergence beyond lane tests (data-dependent branches follow
-`conds`), cache behavior (hit rates are inputs), shared-memory bank conflicts
-(`shared_ways`), instruction
-prefetch across lines, dual issue, outstanding-load (MSHR) limits, SASS stall
-counts (control words), uneven block dispatch across SMs.
+`conds`, or `diverge`), cache behavior beyond re-reads (hit rates are inputs, and they
+apply to every other load alike unless `load_hits` names one), shared-memory bank conflicts
+(`shared_ways`), instruction prefetch across lines, dual issue, outstanding-load
+(MSHR) limits, SASS control words beyond the guard and `BSYNC` costs, the
+constant cache (constant lines share the instruction L1), uneven block dispatch
+across SMs.
+
+Accuracy (A100, Nsight Compute times; the fix-ci skill's section 5.8 has the details):
+run from SASS with the measured trace (`trips`/`probs` from Nsight's executed
+instructions per line) and memory inputs from the DRAM bytes, 12 builds of RRTMGP's
+fused two-stream kernels come out at 0.66-1.00 of the measured time (median error 10%;
+warp cycles per issued instruction 0.79-1.02 of Nsight's), and the changes between
+builds within 17% (median; 6% between consecutive builds). Most of the rest is which
+loads miss: `hits` spreads the DRAM misses over every load, while on the GPU a few
+loads take them (assigning them by Nsight's per-line stall samples adds 6-15%). The
+theoretical occupancy matches Nsight's on 5152 ClimaAtmos launches. IR predictions
+bracket the measured one-thread-per-column RRTMGP solves (0.58-0.70 to 2.3-2.6x) when
+hit rates and ILP are unknown. A blind test of the 2026-10 version: median error 17%
+over 8066 kernel times on A100, V100 and P100. From device-free IR with the flags alone
+(default `hits`), 15 flagship-AMIP ClimaAtmos kernels (fused column loops with barriers,
+a slab loop, pointwise microphysics; A100 normal runs) come out within 25% for 8, within
+1.5x for 11 and within 2x for 14 (median error 24%); the SGS-quadrature microphysics
+kernel, whose work depends on data, 4x too fast.
 """
 module GPUPerfModel
 
@@ -139,12 +197,14 @@ export DEVICES, device_ir, parse_llvm, parse_sass, simulate, op_counts, occupanc
 #  NC   Nsight Compute 2025 on an A100-SXM4-80GB (ClimaCore kernels): the ADU pipe's peak,
 #       sm__inst_executed_pipe_adu.peak_sustained, is 0.5 inst/clk/SM; MATCH.ANY counts one
 #       inst per distinct operand value among the lanes there (one in smsp__ counters)
+#  NC2  Nsight Compute on the CI's A100-SXM4-80GB at 1.14 GHz: warp-state samples per SASS
+#       line of 12 builds of RRTMGP's fused two-stream kernels (1.7e11 warp instructions)
 #  ASM  assumption, no measurement found: check against Nsight Compute
 const OPS = Dict(
     # FADD FMUL FFMA; J18, A22 T2, PG
     :FP32 => ((6, 64, :fma), (4, 64, :fma), (4, 64, :fma)),
-    # IADD3; J18, A22 T2, PG, BP
-    :IADD => ((6, 64, :fma), (4, 64, :alu), (4, 128, :alu, :fma)),
+    # IADD3; J18, A22 T2, PG, BP (IADD3 64 on 8.0), NC2 (back to back: 2.65 cycles)
+    :IADD => ((6, 64, :fma), (4, 64, :alu), (4, 64, :alu)),
     # LOP3 SHF SEL MOV; J18, PG; sm_80 lat ASM
     :ALU => ((6, 64, :fma), (4, 64, :alu), (4, 64, :alu)),
     # ISETP FSETP; J18, PG; sm_80 lat ASM
@@ -189,14 +249,21 @@ struct Device
     smem_reserved::Int
     ops::Dict{Symbol, Tuple}
 
-    # cycles; dram_loaded: see `loaded`
-    lat::NamedTuple{(:l1, :l2, :dram, :shared, :con, :dram_loaded), NTuple{6, Float64}}
+    # cycles; dram: unloaded; dram_queue, dram_loaded: see `loaded`; guard: from a
+    # predicate's producer to a SASS op guarded by it (a conditional branch); sync: from a
+    # SASS `BSYNC` to the warp's next op
+    lat::NamedTuple{
+        (:l1, :l2, :dram, :shared, :con, :dram_queue, :dram_loaded, :guard, :sync),
+        NTuple{9, Float64},
+    }
 
     # B/clk (l1, shared per SM)
     bw::NamedTuple{(:l1, :shared, :l2, :dram), NTuple{4, Float64}}
 
-    # L1 data cache (shared memory carveout 0)
+    # L1 data cache (shared memory carveout 0) and the carveouts the driver can pick, in
+    # bytes (empty: shared memory separate from the L1)
     l1_bytes::Int
+    carveouts::Vector{Int}
     icache::NamedTuple{
         (:l0, :l1, :line0, :line1, :miss0, :miss1, :inst),
         NTuple{7, Float64},
@@ -237,13 +304,25 @@ device(
     lat,
     bw,
     l1_bytes,
+    carveouts,
     icache,
 ) = Device(name, sm,
     n_sm, ghz, n_sched, 64, 32, 65536, smem, smem_block, unit, reserved,
     Dict{Symbol, Tuple}(c => r[i] for (c, r) in OPS),
-    lat, bw, l1_bytes, icache)
+    lat, bw, l1_bytes, carveouts, icache)
 
 const GiB = 1.073741824
+
+# L2 capacity by SM version (WP; V100, P100 whitepapers): 4, 6 and 40 MiB
+const L2_BYTES = Dict(60 => 4 * 2^20, 70 => 6 * 2^20, 80 => 40 * 2^20)
+
+# L2 write combining by SM version (`Kernel.combine`). sm_80: Nsight Compute's DRAM bytes of 62
+# ClimaAtmos kernels whose warps write parts of sectors that other warps complete (median error
+# 0.28 without, 0.13 with). sm_60: no combining; a partially written sector is read and written
+# per warp access (P100 FD stencils: aligned and misaligned columns of equal bytes take 163 and
+# 207 µs, a misaligned column's extra time does not scale with its element size). sm_70: not
+# measured.
+const L2_COMBINE = Dict(60 => false, 70 => false, 80 => true)
 
 const DEVICES = Dict(
     # P100-PCIE: lat J18 T3.1 (L1 82, L2 234, shared 24, const 24), A19 Fig. 6a (DRAM 482);
@@ -257,14 +336,17 @@ const DEVICES = Dict(
                 dram = 482.0,
                 shared = 24.0,
                 con = 24.0,
+                dram_queue = 0.0,
                 dram_loaded = 482.0,
-            ),  # loaded ASM (= unloaded)
+                guard = 12.0,
+                sync = 1.0,
+            ),  # loaded ASM (= unloaded); guard, sync ASM (= SETP, BRA)
             (
                 l1 = 31.3,
                 shared = 7763GiB / 56 / 1.328,
                 l2 = 1624 / 1.328,
                 dram = 510GiB / 1.328,
-            ), 24576,  # J18 T3.1
+            ), 24576, Int[],  # J18 T3.1 (L1/texture separate from shared memory)
             (; ICACHE_70..., l0 = 8192.0, miss0 = 48.0, miss1 = 234.0, inst = 32 / 3)),
     # V100-PCIE: lat J18 (L1 28, L2 193, DRAM 375 = L2 miss + TLB hit, shared 19, const 27);
     # bw J18 (L1 108.3, shared 12080 GiB/s, L2 2155 GB/s, DRAM 750 GiB/s)
@@ -276,22 +358,28 @@ const DEVICES = Dict(
                 dram = 375.0,
                 shared = 19.0,
                 con = 27.0,
+                dram_queue = 0.0,
                 dram_loaded = 375.0,
-            ),  # loaded ASM (= unloaded)
+                guard = 4.0,
+                sync = 1.0,
+            ),  # loaded ASM (= unloaded); guard, sync ASM (= SETP, BRA)
             (
                 l1 = 108.3,
                 shared = 12080GiB / 80 / 1.380,
                 l2 = 2155 / 1.380,
                 dram = 750GiB / 1.380,
-            ), 131072, ICACHE_70),
+            ), 131072, 1024 .* [0, 8, 16, 32, 64, 96], ICACHE_70),  # PG §16.6.2
     # A100-SXM4-80GB (CliMA CI): lat L25 T3 (L1 33, shared 29, DRAM 566), T4 (L2 near hit
     # 208; far hit 357), const ASM (V100); bw L25 T5 (L1 99.5, shared 127.9, L2 2008 B/clk),
-    # DRAM 2039 GB/s (WP) × 0.905 (L25 T5 measured/peak on A100 PCIe). dram_loaded = 800:
-    # MEASURED CALIBRATION (A100 Nsight Compute profile of a latency-bound fused
-    # linear-solver kernel at 47% DRAM / 60% L2 throughput, 24 warps/SM: warp cycles per
-    # instruction 15.3 with long_scoreboard 56%; the model gives 11.6 at the unloaded 566
-    # and 13.3 at 800 from the kernel's SASS; 800 also keeps the DRAM-bound unfused kernels
-    # within 25%).
+    # DRAM 2039 GB/s (WP) × 0.905 (L25 T5 measured/peak on A100 PCIe).
+    # dram_queue = 500, dram_loaded = 1100: FITTED TO NC2 (loads that miss to DRAM, with a
+    # consumer within 4 instructions, wait 708-1105 cycles at 26-47% of the peak DRAM
+    # throughput; 566 + q u/(1 - u) at u = throughput / 0.905: q = 500 from all 12 builds,
+    # median error 6%; q = 524 or 495 from either half of the builds, median error 6% and
+    # at most 22% on the other half; dram_loaded = the largest measured wait).
+    # guard = 14: NC2 (a predicate's producer to the branch or guarded op that reads it, 1-2
+    # instructions later: 13.8-15.3 cycles over 2300 sites; to an operand use: 4.2);
+    # sync = 10: NC2 (9.4 cycles of branch_resolving at the op after a BSYNC, + its issue).
     :sm_80 =>
         device(3, "NVIDIA A100-SXM4-80GB", 80, 108, 1.410, 4, 167936, 166912, 128, 1024,
             (
@@ -300,11 +388,29 @@ const DEVICES = Dict(
                 dram = 566.0,
                 shared = 29.0,
                 con = 27.0,
-                dram_loaded = 800.0,
+                dram_queue = 500.0,
+                dram_loaded = 1100.0,
+                guard = 14.0,
+                sync = 10.0,
             ),
             (l1 = 99.5, shared = 127.9, l2 = 2008.0, dram = 2039 * 0.905 / 1.410),
-            196608, ICACHE_70),  # L1 192 KB: WP
+            196608, 1024 .* [0, 8, 16, 32, 64, 100, 132, 164], ICACHE_70),  # L1 192 KB: WP; carveouts PG §16.7.2, NC
 )
+
+"""
+    l1_room(dev, R, shmem)
+
+L1 bytes beside the shared memory of `R` resident blocks of `shmem` bytes: the driver picks
+the smallest carveout that holds their shared memory and its reservation per block (A100
+Nsight Compute: 12 blocks of 9.47 KB take the 132 KiB carveout, 9 blocks 100 KiB, 16 blocks
+164 KiB).
+"""
+function l1_room(dev, R, shmem)
+    isempty(dev.carveouts) && return dev.l1_bytes
+    need = R * (shmem + dev.smem_reserved)
+    c = something(findfirst(>=(need), dev.carveouts), length(dev.carveouts))
+    return max(0, dev.l1_bytes - dev.carveouts[c])
+end
 
 "Copy of `dev` with fields replaced, e.g. `with(dev; lat = (; dev.lat..., l2 = 357.0))`."
 with(dev::Device; kw...) =
@@ -390,8 +496,24 @@ mutable struct Kernel
     # parsed global access => (sectors, partial, waves, lines, L1 fraction of a load: NaN
     # if unknown) when the run-time divisors of the thread index are 1 (`inner_extent = 1`)
     extent1::Dict{Int, NTuple{5, Float32}}
+    # parsed global load => (sectors its first 16 warps read, the reuse distances of those
+    # sectors that earlier loads of the same iteration of its innermost loop read (the
+    # distinct sectors read in between, in bytes per thread), of those that the same load
+    # read in an earlier warp (0), the latest of those earlier loads)
+    rereads::Dict{Int, Tuple{Int, Vector{Float32}, Vector{Float32}, Int}}
     # parsed ops of shuffle member-mask checks (dropped on sm_6x, see `simulate`)
     syncs::Set{Int}
+    # parsed SASS op guarded by a predicate (`@P0`, also a conditional branch) => that
+    # predicate's value
+    guards::Dict{Int, Int32}
+    # parsed SASS `BSYNC` ops
+    bsyncs::Set{Int}
+    # two-way branch of unknown (data-dependent) probability => its reconvergence block
+    # (immediate post-dominator), for `diverge`
+    dmerges::Dict{Int, Int}
+    # parsed global store => (sectors it writes to DRAM, partially written sectors it reads from
+    # DRAM first) per warp access where L2 combines writes into full sectors (`fill_combine!`)
+    combine::Dict{Int, NTuple{2, Float32}}
 end
 Kernel() =
     Kernel(UInt8[], Int32[], Int32[], Int32[1], Int32[], Int16[], Float32[], Float32[],
@@ -402,7 +524,9 @@ Kernel() =
         String[], 0, Dict{Int, Int}(), Int32[], Set{Int}(), Set{Int}(), Dict{Int, Int}(),
         Dict{Int, Tuple{Vector{UInt8}, Int}}(), Dict{Int, Tuple{Int, Vector{Int}}}(),
         Dict{Int, Int}(), Dict{Int, Tuple{Int, Int}}(), Dict{Int, Vector{UInt8}}(),
-        Dict{Int, Tuple{Int, Int}}(), Dict{Int, NTuple{5, Float32}}(), Set{Int}())
+        Dict{Int, Tuple{Int, Int}}(), Dict{Int, NTuple{5, Float32}}(),
+        Dict{Int, Tuple{Int, Vector{Float32}, Vector{Float32}, Int}}(), Set{Int}(),
+        Dict{Int, Int32}(), Set{Int}(), Dict{Int, Int}(), Dict{Int, NTuple{2, Float32}}())
 
 # `Kernel.extent1` of a parsed kernel, evaluated at its first `simulate` with
 # `inner_extent = 1`
@@ -763,6 +887,28 @@ const ICMPS = Dict(
 
 const LaneVal = Union{Nothing, Tuple{Vector{Int128}, Bool}}
 
+# Append to `ts` the (sector, bytes written) of a warp access that stores `nby` bytes per lane
+# at the lanes' addresses `x`, for the lanes in `mask`: one entry per sector.
+function sector_bytes!(ts::Vector{Tuple{Int128, UInt32}}, x::Vector{Int128}, mask::UInt32, nby::Int)
+    n0 = length(ts)
+    for (l, q) in enumerate(x)
+        (mask >> (l - 1)) & 1 == 1 || continue
+        (s, o, r) = (q >> 5, Int(q & 31), nby)
+        while r > 0
+            e = min(o + r, 32)
+            push!(ts, (s, (typemax(UInt32) >> (32 - e + o)) << o))
+            (s, o, r) = (s + 1, 0, r - e + o)
+        end
+    end
+    sort!(view(ts, (n0 + 1):length(ts)))
+    j = n0
+    for t in (n0 + 1):length(ts)
+        j > n0 && ts[j][1] == ts[t][1] ? (ts[j] = (ts[j][1], ts[j][2] | ts[t][2])) :
+        (j += 1; ts[j] = ts[t])
+    end
+    return resize!(ts, j)
+end
+
 struct IRInst
     dst::String
     op::String
@@ -1017,7 +1163,10 @@ function parse_llvm(ir::AbstractString; fn = nothing)
     isempty(fs) || !any(l -> any(f -> occursin(f, l), fs), body) ||
         (body = Base.invokelatest(expand_kernel, lines, body, links, K.notes))
     for l in body
-        if !isempty(pending) || startswith(strip(l), "switch") && !occursin(']', l)
+        # A `switch` instruction may span lines up to its `]`; a block label can also start
+        # with "switch" (`switch.early.test:` in Julia 1.13 IR), so the instruction is
+        # recognized by the whitespace after its opcode.
+        if !isempty(pending) || occursin(r"^switch\s", strip(l)) && !occursin(']', l)
             pending *= " " * strip(l)
             occursin(']', l) || continue
             l = pending
@@ -1237,7 +1386,7 @@ function parse_llvm(ir::AbstractString; fn = nothing)
     vals = [LaneVal[] for _ in 1:32]
     function ref(s)
         s = strip(s)
-        c = cval(s)
+        c = s == "true" ? Int128(1) : s == "false" ? Int128(0) : cval(s)
         c !== nothing && (push!(consts, c); return -length(consts))
         startswith(s, "%") || startswith(s, "@") || return 0
         key = startswith(s, "@") ? s : valname(s)  # a module global (constant table): invariant
@@ -1348,13 +1497,31 @@ function parse_llvm(ir::AbstractString; fn = nothing)
             y = lanev(nrefs[i][j], w, d)
             (y === nothing || !invariant(y[1])) && break
         end
+        # A constant offset from a pointer that another GEP computed (LLVM 18+ splits
+        # `a[j - 1]` into a GEP by `j` and a byte GEP by -4) has that GEP's position, shifted
+        # by the offset when it is a whole number of that GEP's elements.
+        if y !== nothing && invariant(y[1]) && d < 32
+            base = nrefs[i][1]
+            while base > 0 && (kind[base] == 0 && decode!(base); kind[base] == K_CAST)
+                base = nrefs[base][1]
+            end
+            if base > 0 && kind[base] == K_GEP
+                pos = loadpos(base, w, d + 1)
+                (pos === nothing || pos === UNK) && return pos
+                length(nrefs[i]) == 2 && length(steps[base]) == 1 || return pos
+                (bytes, size) = (first(y[1]) * steps[i][1], steps[base][1])
+                return size > 0 && rem(bytes, size) == 0 ? pos .+ div(bytes, size) : pos
+            end
+        end
         return y === nothing ? nothing : y[1] .+ 1
     end
 
     # Lanes' paths into block `b`: each lane follows the branches from the kernel's entry,
     # evaluated with its own values, to its first arrival at `b`; the label of the block it
     # arrives from, by lane, or nothing (an unknown or inexact branch, a revisited block, an
-    # exit, more than 64 blocks). A phi that merges forward paths takes each lane's value.
+    # exit, more than 64 blocks). An unknown two-way branch whose one side ends the kernel
+    # (a bounds check, an error trap) takes the other side, as the walk's entry guards do.
+    # A phi that merges forward paths takes each lane's value.
     tparse = Dict{Int, Any}()  # block => (condition or switch value ref, labels, cases)
     labels = K.labels
     pmemo = Dict{Tuple{Int, Int}, Union{Nothing, Vector{String}}}()
@@ -1389,12 +1556,18 @@ function parse_llvm(ir::AbstractString; fn = nothing)
                 nx = labs[1]
                 if c != 0
                     v = lanev(c, w, d + 1)
-                    (v === nothing || !v[2]) && return nothing
-                    m = c > 0 && nbits[c] > 0 ? nbits[c] : Int128(2)^64
-                    j = findfirst(q -> mod(q, m) == mod(v[1][l], m), cases)
-                    nx =
-                        isempty(cases) ? labs[v[1][l] != 0 ? 1 : 2] :
-                        j === nothing ? labs[1] : labs[j + 1]
+                    if v === nothing || !v[2]
+                        ends = [!haskey(tparse, label_of[x]) for x in labs]
+                        length(labs) == 2 && isempty(cases) && count(ends) == 1 ||
+                            return nothing
+                        nx = labs[ends[1] ? 2 : 1]
+                    else
+                        m = c > 0 && nbits[c] > 0 ? nbits[c] : Int128(2)^64
+                        j = findfirst(q -> mod(q, m) == mod(v[1][l], m), cases)
+                        nx =
+                            isempty(cases) ? labs[v[1][l] != 0 ? 1 : 2] :
+                            j === nothing ? labs[1] : labs[j + 1]
+                    end
                 end
                 y = label_of[nx]
                 y == b && (out[l] = labels[x]; break)
@@ -1406,7 +1579,7 @@ function parse_llvm(ir::AbstractString; fn = nothing)
         return pmemo[(b, w)] = out
     end
 
-    # A phi that merges forward paths, with `inner_extent = 1`: each lane's incoming value
+    # A phi that merges forward paths: each lane's incoming value
     function phi_lanes(i, w, d)::LaneVal
         (b, labs) = philab[i]
         rs = nrefs[i]
@@ -1480,7 +1653,7 @@ function parse_llvm(ir::AbstractString; fn = nothing)
             all(x -> invariant(x[1]), xs) ? (UNK, false) : nothing
         elseif k == K_PHI
             x =
-                w > 16 && haskey(philab, i) ?
+                haskey(philab, i) ?
                 Base.inferencebarrier(phi_lanes)(i, w, d)::LaneVal : nothing
             for j in eachindex(rs)
                 x === nothing || break
@@ -1650,12 +1823,12 @@ function parse_llvm(ir::AbstractString; fn = nothing)
         return v === nothing ? 0 : length(unique(mod.(v, Int128(2)^32)))
     end
     unknown_footprints = Ref(0)
-    pend = Tuple{Int, String, Int, Bool, NTuple{4, Float32}}[]  # global accesses
+    pend = Tuple{Int, String, Int, Bool, NTuple{4, Float32}, Int}[]  # global accesses (block)
 
     # `Kernel.extent1`: footprints with `inner_extent = 1` (warps 17-32) and L1 shares
     function fill_extent1!(ext1)
         wo = isempty(divisors) ? 0 : 16
-        for (k, ptr, nby, load, f) in pend
+        for (k, ptr, nby, load, f, _) in pend
             f1 = wo == 0 ? f : footprint(ptr, nby, wo)
             f1 = Float32.((f1[1], load ? 0 : f1[2], f1[3], f1[4]))
             (load || f1 != f) && (ext1[k] = (f1..., load ? l1share(ptr, nby, wo) : NaN32))
@@ -1687,6 +1860,191 @@ function parse_llvm(ir::AbstractString; fn = nothing)
             end
         end
         return Float32(hit / n)
+    end
+
+    # Lanes of warps 1-16 that reach each block on its first visit (a bit per lane): from
+    # the entries along the forward edges; a branch on an exact lane value sends each lane
+    # its own way, other branches send all of a block's lanes both ways.
+    function lanemasks()
+        nb = length(K.labels)
+        back = Set(back_edges(K, roots(K)))
+        all1 = typemax(UInt32)
+        m = [zeros(UInt32, length(LANES)) for _ in 1:nb]
+        foreach(r -> m[r] .= all1, roots(K))
+        changed = true
+        while changed
+            changed = false
+            for b in 1:nb
+                ss = K.succs[b]
+                c = length(ss) == 2 && !isempty(K.conds[b]) ? ref("%" * K.conds[b]) : 0
+                for w in eachindex(LANES)
+                    mb = m[b][w]
+                    mb == 0 && continue
+                    x = c > 0 ? lanev(c, w) : nothing
+                    tb = x !== nothing && x[2] ?
+                         reduce(|, (UInt32(1) << (l - 1) for l in 1:32 if x[1][l] != 0);
+                        init = UInt32(0)) : all1
+                    fb = x !== nothing && x[2] ? ~tb : all1
+                    for (i, t) in enumerate(ss)
+                        (b, t) in back && continue
+                        e = mb & (c > 0 ? (i == 1 ? tb : fb) : all1)
+                        m[t][w] | e == m[t][w] || (m[t][w] |= e; changed = true)
+                    end
+                end
+            end
+        end
+        return m
+    end
+
+    # `Kernel.rereads`: the L1 reuse of the lines that a load re-reads within one iteration
+    # of its innermost loop (or one pass outside loops), e.g. a field that a fused column
+    # kernel reads in several stages (LLVM does not merge loads across barriers and stores)
+    # or a stencil's neighboring level. The loads' first 16 warps run in program order (an
+    # iteration's lane addresses, phis at their first incoming value; only the lanes that
+    # reach the load's block, `lanemasks`); a sector that an earlier load of the same loop
+    # read through the same base pointer and run-time values is re-read at a reuse
+    # distance: the distinct sectors that all loads read since its last read (LRU), in
+    # bytes per thread. `simulate` keeps it in L1 when the resident threads' distance fits
+    # in the L1 beside the shared memory (no L2 traffic), ready when the earlier load's
+    # value is (a merge into a miss in flight) and no sooner than an L1 hit, else in L2
+    # when all SMs' resident threads' distance fits in half the L2. The same load in later
+    # warps merges into its first warp's sectors (no traffic).
+    unkleaves = Dict{Int, Vector{Int}}()
+    function leaves(i)  # run-time values (kernel arguments) an address depends on
+        haskey(unkleaves, i) && return unkleaves[i]
+        out = Int[]
+        seen = Set{Int}()
+        todo = [i]
+        while !isempty(todo)
+            j = pop!(todo)
+            (j <= 0 || j in seen) && continue
+            push!(seen, j)
+            kind[j] == 0 && decode!(j)
+            kind[j] == K_UNK && push!(out, j)
+            append!(todo, nrefs[j])
+        end
+        return unkleaves[i] = sort!(out)
+    end
+    function fill_rereads!(rr, masks)
+        nt = 32 * length(LANES)
+        inner(b) = (
+            hs = [h for (h, body) in loopbody if b in body];
+            isempty(hs) ? 0 : argmin(h -> length(loopbody[h]), hs)
+        )
+        Sec = Tuple{Vector{Int}, Int128}
+        acc = Tuple{Int, Int, Vector{Sec}}[]  # (load, scope, sectors)
+        for (k, ptr, nby, load, f, blk) in pend
+            load && f[1] >= 0 || continue  # not through a loaded index
+            i = ref(ptr)
+            key = leaves(i)
+            secs = Sec[]
+            ok = true
+            for w in eachindex(LANES)
+                mk = masks[blk][w]
+                mk == 0 && continue
+                x = lanev(i, w)
+                x === nothing && (ok = false; break)
+                ws = Int128[]
+                for (l, a) in enumerate(x[1])
+                    (mk >> (l - 1)) & 1 == 1 && append!(ws, (a >> 5):((a + nby - 1) >> 5))
+                end
+                foreach(s -> push!(secs, (key, s)), unique!(sort!(ws)))
+            end
+            ok && push!(acc, (k, inner(blk), secs))
+        end
+        isempty(acc) && return rr
+        ntouch = sum(a -> length(a[3]), acc)
+        fen = zeros(Int, ntouch)  # Fenwick tree: 1 at the last read of each sector
+        add!(t, v) = (while t <= ntouch; fen[t] += v; t += t & -t; end)
+        upto(t) = (s = 0; while t > 0; s += fen[t]; t -= t & -t; end; s)
+        lastread = Dict{Sec, Int}()
+        scoped = Dict{Tuple{Int, Sec}, Int}()  # (scope, sector) => its last load
+        now = 0
+        for (k, scope, secs) in acc
+            ds = Float32[]  # re-reads of earlier loads' sectors
+            dm = Float32[]  # the same load in an earlier warp
+            src = t1 = 0
+            mine = Set{Sec}()
+            for s in secs  # against the reads before this load
+                if s in mine
+                    push!(dm, 0.0f0)
+                    continue
+                end
+                push!(mine, s)
+                k0 = get(scoped, (scope, s), 0)
+                k0 > 0 || continue
+                t0 = lastread[s]
+                t0 > t1 && ((src, t1) = (k0, t0))
+                push!(ds, Float32(32 * (upto(now) - upto(t0)) / nt))
+            end
+            for s in secs
+                now += 1
+                t0 = get(lastread, s, 0)
+                t0 > 0 && add!(t0, -1)
+                add!(now, 1)
+                lastread[s] = now
+                scoped[(scope, s)] = k
+            end
+            isempty(ds) && isempty(dm) || (rr[k] = (length(secs), ds, dm, src))
+        end
+        return rr
+    end
+
+    # `Kernel.combine`: L2 keeps the bytes written to a sector (write-back, byte masks), so a
+    # sector that the stores through one array write in full, over the lanes of the first 16
+    # warps of a block that reach them, goes to DRAM once and is not read first. A warp access
+    # pays for the bytes it writes there that no store of a dominating block wrote before (the
+    # stores on either side of a branch each pay in full); its other sectors keep the per-warp
+    # charge (a partially written one is read first).
+    function fill_combine!(cb, masks, dom)
+        full = typemax(UInt32)
+        arrays = Dict{Vector{Int}, Int}()
+        st = [(k, ptr, nby, blk, get!(arrays, leaves(ref(ptr)), length(arrays) + 1), f[2] > 0)
+              for (k, ptr, nby, load, f, blk) in pend if !load && f[1] > 0]
+        n = zeros(Int, length(arrays))  # only partial sectors or two stores can combine
+        foreach(t -> n[t[5]] += 1 + t[6], st)
+        acc = Tuple{Int, Int, Int, Int, Vector{Tuple{Int128, UInt32}}}[]
+        cover = Dict{Tuple{Int, Int128}, UInt32}()  # (array, sector) => bytes written
+        touches = Dict{Tuple{Int, Int128}, Vector{Tuple{Int, Int, UInt32}}}()
+        for (k, ptr, nby, blk, a, _) in st
+            n[a] > 1 || continue
+            i = ref(ptr)
+            ts = Tuple{Int128, UInt32}[]  # (sector, bytes) per warp access
+            nw = 0
+            for w in eachindex(LANES)
+                mk = masks[blk][w]
+                mk == 0 && continue
+                x = lanev(i, w)
+                x === nothing && (nw = 0; break)
+                nw += 1
+                sector_bytes!(ts, x[1], mk, nby)
+            end
+            nw == 0 && continue
+            push!(acc, (k, a, blk, nw, ts))
+            for (sec, m) in ts
+                cover[(a, sec)] = get(cover, (a, sec), 0x0) | m
+                push!(get!(Vector{Tuple{Int, Int, UInt32}}, touches, (a, sec)), (length(acc), blk, m))
+            end
+        end
+        for (j, (k, a, blk, nw, ts)) in enumerate(acc)
+            d = 0.0
+            p = 0
+            for (sec, m) in ts
+                if cover[(a, sec)] == full
+                    # bytes that another store wrote before, on every path here, are not new
+                    red = 0x00000000
+                    for (j2, b2, m2) in touches[(a, sec)]
+                        j2 != j && b2 in dom[blk] && (b2 != blk || j2 < j) && (red |= m2)
+                    end
+                    d += count_ones(m & ~red) / 32
+                else
+                    d += 1
+                    p += m != full
+                end
+            end
+            (d, p) == (length(ts), count(t -> t[2] != full, ts)) || (cb[k] = Float32.((d, p) ./ nw))
+        end
+        return cb
     end
 
     # (sectors, partially written sectors, L1 bank passes, 128-byte lines) of one warp access,
@@ -2181,7 +2539,7 @@ function parse_llvm(ir::AbstractString; fn = nothing)
                 push!(
                     pend,  # see `fill_extent1!`
                     (length(K.cls) + 1, ptr, v === nothing ? (mem ? typesize(t) : 4) : v[2],
-                        c === :LDG, Float32.(f)),
+                        c === :LDG, Float32.(f), r.block),
                 )
 
             # member of a vectorized run: its value comes with the carrier access
@@ -2364,8 +2722,15 @@ function parse_llvm(ir::AbstractString; fn = nothing)
         K.lanes[b] = copy(ntrue)
     end
     isempty(forks) && isempty(K.wsplit) || reconverge!(K, forks)
-    kpreds = [Int[] for _ in K.labels]
-    foreach(b -> foreach(x -> push!(kpreds[x], b), K.succs[b]), eachindex(K.labels))
+    # data-dependent two-way branches and where their sides rejoin (`diverge`)
+    let D = Kernel()
+        D.labels, D.succs, D.probs = K.labels, K.succs, K.probs
+        reconverge!(D, [b for b in eachindex(K.labels) if length(K.succs[b]) == 2 &&
+                        !isempty(K.conds[b]) && !(b in forks) && !haskey(K.wsplit, b) &&
+                        any(isnan, K.probs[b])]; warm = true)
+        K.dmerges = D.merges
+    end
+    kpreds = warm_preds(K)
     for (u, h) in back_edges(K, roots(K))
         haskey(term, u) || continue
         lbody = Set([h])
@@ -2414,22 +2779,34 @@ function parse_llvm(ir::AbstractString; fn = nothing)
     end
     ext1 = K.extent1
     isempty(pend) || (EXTENT1[K] = () -> fill_extent1!(ext1))
+    if !isempty(pend)
+        masks = lanemasks()
+        fill_rereads!(K.rereads, masks)
+        fill_combine!(K.combine, masks, dom)
+    end
     return K
 end
 
 # Reconvergence block of each divergent branch in `forks`: its immediate post-dominator
 # (post-dominator sets by data flow over the reversed CFG; none: the warps exit apart).
-function reconverge!(K::Kernel, forks)
+function reconverge!(K::Kernel, forks; warm = false)
     nb = length(K.labels)
     ws = collect(keys(K.wsplit))
-    pdom = [isempty(K.succs[b]) ? BitSet([b]) : BitSet(1:nb) for b in 1:nb]
+    # `warm`: over the edges that can run; no warp takes an edge of probability 0 (into a
+    # trap or `unreachable` path), so such a path neither ends a warp's path nor keeps its
+    # lanes apart
+    succs = !warm ? K.succs : [
+        (w = [s for (i, s) in enumerate(K.succs[b]) if warm_edge(K, b, i)];
+        isempty(w) ? K.succs[b] : w) for b in 1:nb
+    ]
+    pdom = [isempty(succs[b]) ? BitSet([b]) : BitSet(1:nb) for b in 1:nb]
     changed = true
     while changed
         changed = false
         for b in nb:-1:1
-            isempty(K.succs[b]) && continue
+            isempty(succs[b]) && continue
             d = push!(
-                reduce(intersect, (pdom[x] for x in K.succs[b]); init = BitSet(1:nb)),
+                reduce(intersect, (pdom[x] for x in succs[b]); init = BitSet(1:nb)),
                 b,
             )
             d == pdom[b] || (pdom[b] = d; changed = true)
@@ -2549,7 +2926,21 @@ function propagate_cold!(cold, succs)
     end
 end
 
-# (latch, header) pairs from a DFS of the CFG from `roots` (the kernel's entry: its own loops)
+# An edge of static probability 0 (into a slow, error or `unreachable` path) belongs to no
+# loop: out-of-line code (a divergent-warp fallback, the code after a trap) that branches
+# back into the middle of a loop would otherwise make the loop irreducible.
+warm_edge(K, b, i) = !(K.probs[b][i] == 0)
+
+function warm_preds(K)
+    preds = [Int[] for _ in K.blocks]
+    for b in eachindex(K.blocks), (i, s) in enumerate(K.succs[b])
+        warm_edge(K, b, i) && push!(preds[s], b)
+    end
+    return preds
+end
+
+# (latch, header) pairs from a DFS of the CFG's warm edges from `roots` (the kernel's entry:
+# its own loops)
 function back_edges(K, roots = 1:1)
     edges = Tuple{Int, Int}[]
     state = zeros(Int8, length(K.blocks))
@@ -2561,6 +2952,7 @@ function back_edges(K, roots = 1:1)
             b, i = stack[end]
             i > length(K.succs[b]) && (state[b] = 2; pop!(stack); continue)
             stack[end] = (b, i + 1)
+            warm_edge(K, b, i) || continue
             s = K.succs[b][i]
             state[s] == 1 ? push!(edges, (b, s)) :
             state[s] == 0 && (state[s] = 1; push!(stack, (s, 1)))
@@ -2610,9 +3002,14 @@ keyed by block label (".L_x_3" or address "0x0120"); `conds` keys are guards
 ("!P0") and give the probability of taking the branch. A guarded `EXIT`/`RET`
 branches to a final empty "EXIT" block (so trips can end a loop there); an
 unguarded `CALL` of a subroutine or of another function in the text steps into
-it (`Kernel.calls`) and its unguarded `RET` returns; `\$__internal_*` /
-`*_slowpath` subroutines and blocks that only call them are cold (edge
-probability 0). Control words (stall counts, barrier masks) are not read.
+it (`Kernel.calls`) and its unguarded `RET` returns; a subroutine that reaches no
+`RET` (an error report that ends in `BPT.TRAP`, which ends its path) does not
+return, so its call branches into it. Cold (edge probability 0): `\$__internal_*` /
+`*_slowpath` subroutines, traps, non-returning subroutines, `BRA.DIV` targets (the
+fallback of a warp-synchronous op for a diverged warp; `BRA.DIV` is conditional,
+guarded or not), and the blocks that only lead there. A listing without labels (Nsight
+Compute's source page) works: blocks are named by address. Control words (stall counts,
+barrier masks) are not read.
 `K.frame` is the highest stack-pointer (`R1`) offset of the local accesses plus
 their size, `K.clines` the constant-bank line each op reads.
 """
@@ -2684,8 +3081,9 @@ function parse_sass(text::AbstractString)
         get(addr_of, "0x" * lpad(m[2], 4, '0'), nothing)
     )
 
-    # CALL: an edge to the callee (RET ends the walk)
-    isbranch(r) = split(r[3], '.')[1] in ("BRA", "BRX", "JMP", "JMX", "EXIT", "RET", "CALL")
+    # CALL: an edge to the callee (RET ends the walk); a trap (BPT.TRAP) ends its path
+    isbranch(r) =
+        split(r[3], '.')[1] in ("BRA", "BRX", "JMP", "JMX", "EXIT", "RET", "CALL", "BPT")
     leaders = Set([1])
     for (i, r) in enumerate(rows)
         isempty(r[2]) || push!(leaders, i)
@@ -2697,6 +3095,8 @@ function parse_sass(text::AbstractString)
     regs_in(x) = [m.match for m in eachmatch(r"\bU?R\d+\b|\bU?P\d\b", x)]
     calls = Dict{Int, Int}()  # calling block => callee entry
     rets = Set{Int}()
+    traps = Int[]  # blocks that end in an unguarded trap
+    divs = Int[]  # targets of BRA.DIV: the fallback that runs only in a diverged warp
     for (b, s) in enumerate(starts)
         e = b < length(starts) ? starts[b + 1] - 1 : length(rows)
         first_op = length(K.cls) + 1
@@ -2737,6 +3137,9 @@ function parse_sass(text::AbstractString)
             f === nothing || (K.frame = max(K.frame, hex(something(f[1], "0")) + bytes))
             f = match(r"c\[0x(\w+)\]\[0x(\w+)\]", opnds)
             f === nothing || (K.clines[length(K.cls) + 1] = 1024hex(f[1]) + hex(f[2]) ÷ 64)
+            isempty(guard) || occursin("PT", guard) ||
+                (K.guards[length(K.cls) + 1] = reg(replace(guard, r"[@!]" => "")))
+            base == "BSYNC" && push!(K.bsyncs, length(K.cls) + 1)
             dst = emit!(
                 K,
                 c,
@@ -2754,10 +3157,12 @@ function parse_sass(text::AbstractString)
             rows[s][2][1],
         )
         lr = rows[e]
-        t = isbranch(lr) ? target(lr[4]) : nothing
-        fall = e < length(rows) ? [block_of[e + 1]] : Int[]
         op = split(lr[3], '.')[1]
+        t = isbranch(lr) && op != "BPT" ? target(lr[4]) : nothing
+        fall = e < length(rows) ? [block_of[e + 1]] : Int[]
         op == "RET" && isempty(lr[5]) && push!(rets, b)
+        op == "BPT" && isempty(lr[5]) && push!(traps, b)
+        startswith(lr[3], "BRA.DIV") && t !== nothing && push!(divs, block_of[t])
 
         # an unguarded call of a subroutine (not a slow path) returns to the next block
         callee = t === nothing || isempty(rows[t][2]) ? "" : rows[t][2][1]
@@ -2769,9 +3174,13 @@ function parse_sass(text::AbstractString)
 
         # synthetic empty block after the code: the target of guarded EXIT/RET
         term = length(starts) + 1
+        # (BRA.DIV branches only for a diverged warp, guarded or not)
         succ = unique(
             op in ("EXIT", "RET") ? (isempty(lr[5]) ? Int[] : [term; fall]) :
-            t === nothing ? fall : isempty(lr[5]) ? [block_of[t]] : [block_of[t]; fall],
+            op == "BPT" && isempty(lr[5]) ? Int[] :
+            t === nothing ? fall :
+            isempty(lr[5]) && !startswith(lr[3], "BRA.DIV") ? [block_of[t]] :
+            [block_of[t]; fall],
         )
         push!(K.succs, succ)
         push!(K.probs, fill(NaN, length(succ)))
@@ -2787,22 +3196,31 @@ function parse_sass(text::AbstractString)
         push!(K.conds, "")
     end
 
-    # Slow paths (ptxas subroutines for rcp/sqrt/div special inputs,
-    # `$__internal_*`/`*_slowpath`) and the blocks that only lead there are cold: edges into
-    # them get probability 0 where the branch has another way (as the IR front end does for
-    # `unreachable` paths; the fast path's FCHK/BSSY/BRA ops are still charged).
-    cold = [startswith(l, "\$") || occursin("slowpath", l) for l in K.labels]
-    propagate_cold!(cold, K.succs)
-    for b in eachindex(K.labels), (i, s) in enumerate(K.succs[b])
-        cold[s] && !all(cold[K.succs[b]]) && (K.probs[b][i] = 0.0)
-    end
-    for (b, e) in calls  # a subroutine returns from its RET blocks
+    # A subroutine returns from its RET blocks. One that reaches none (an error report that
+    # ends in a trap) does not return: its call branches into it, so the code laid out after
+    # the call is not reached from there, and it is cold.
+    noret = Int[]
+    for (b, e) in calls
         seen = Set([e])
         work = [e]
         while !isempty(work)
             foreach(x -> x in seen || (push!(seen, x); push!(work, x)), K.succs[pop!(work)])
         end
-        K.calls[b] = (e, sort!(collect(intersect(seen, rets))))
+        r = sort!(collect(intersect(seen, rets)))
+        isempty(r) ? (K.succs[b] = [e]; K.probs[b] = [NaN]; K.conds[b] = ""; push!(noret, e)) :
+        (K.calls[b] = (e, r))
+    end
+
+    # Slow paths (ptxas subroutines for rcp/sqrt/div special inputs,
+    # `$__internal_*`/`*_slowpath`), traps (error paths), the fallbacks of warp-synchronous
+    # ops for a diverged warp (BRA.DIV targets), and the blocks that only lead there are cold:
+    # edges into them get probability 0 where the branch has another way (as the IR front end
+    # does for `unreachable` paths; the fast path's FCHK/BSSY/BRA ops are still charged).
+    cold = [startswith(l, "\$") || occursin("slowpath", l) for l in K.labels]
+    cold[[traps; divs; noret]] .= true
+    propagate_cold!(cold, K.succs)
+    for b in eachindex(K.labels), (i, s) in enumerate(K.succs[b])
+        cold[s] && !all(cold[K.succs[b]]) && (K.probs[b][i] = 0.0)
     end
     return K
 end
@@ -2828,10 +3246,10 @@ set when it decided one).
 function walk(K::Kernel; trips = Dict{String, Int}(),
     probs = Dict{Tuple{String, String}, Float64}(),
     conds = Dict{String, Float64}(), default_trip = 1, early = nothing, max_len = 10^7,
-    notes = nothing, phase = nothing, mixed = nothing, warp = nothing, active = nothing)
+    notes = nothing, phase = nothing, mixed = nothing, warp = nothing, active = nothing,
+    diverge = nothing)
     nb = length(K.blocks)
-    preds = [Int[] for _ in 1:nb]
-    foreach(b -> foreach(s -> push!(preds[s], b), K.succs[b]), 1:nb)
+    preds = warm_preds(K)
     bodies = Dict{Int, Set{Int}}()  # natural loops by header
     for (u, h) in back_edges(K, roots(K))
         body = get!(bodies, h, Set([h]))
@@ -2841,6 +3259,29 @@ function walk(K::Kernel; trips = Dict{String, Int}(),
         end
     end
     trip = Dict(h => tripcount(K, h, trips, default_trip, early) for h in keys(bodies))
+    # A loop that `trips` does not name and whose exits all have their probabilities in
+    # `probs` or `conds` (e.g. from measured branch counts) runs the expected count of those:
+    # 1 / (1 - P(no exit in an iteration)) header runs per entry.
+    given(b) =
+        haskey(conds, K.conds[b]) ||
+        all(s -> haskey(probs, (K.labels[b], K.labels[s])), K.succs[b])
+    exiting(b, body) = any(s -> !(s in body), K.succs[b]) && any(s -> s in body, K.succs[b])
+    byprob = Set(
+        h for (h, body) in bodies if !haskey(trips, K.labels[h]) &&
+        any(b -> exiting(b, body), body) && all(b -> !exiting(b, body) || given(b), body)
+    )
+    for h in byprob
+        stay = 1.0
+        for b in bodies[h]
+            exiting(b, bodies[h]) || continue
+            q = haskey(conds, K.conds[b]) ? [conds[K.conds[b]], 1 - conds[K.conds[b]]] :
+                [probs[(K.labels[b], K.labels[s])] for s in K.succs[b]]
+            out = sum((q[i] for (i, s) in enumerate(K.succs[b]) if !(s in bodies[h]));
+                init = 0.0)
+            stay *= 1 - out / max(sum(q), eps())
+        end
+        stay < 1 && (trip[h] = max(1, round(Int, 1 / (1 - stay))))
+    end
     if notes !== nothing
         # the kernel's outermost loops (not in a device function, not nested): their count is
         # usually the work per thread, which `loops` does not describe
@@ -2848,7 +3289,8 @@ function walk(K::Kernel; trips = Dict{String, Int}(),
         outer(h) = h in kh && !any(g -> g != h && h in bodies[g], kh)
         for h in keys(bodies)
             l, n = K.labels[h], trip[h]
-            (haskey(trips, l) || !(h in K.early) && haskey(K.trips, h)) && continue
+            (haskey(trips, l) || h in byprob || !(h in K.early) && haskey(K.trips, h)) &&
+                continue
             msg =
                 !(h in K.early) ? "unknown trip count, using $n" :
                 early === nothing ?
@@ -2911,13 +3353,17 @@ function walk(K::Kernel; trips = Dict{String, Int}(),
         end
     end
     # A loop's zero-trip guard (in a loop or not): an unset two-way branch whose one side runs
-    # straight into the header of a loop that the other side does not reach without passing
-    # the branch again enters the loop (LLVM tests a rotated loop's run-time bound before it).
+    # straight (over warm edges: past the cold side of an unswitched loop's test) into the
+    # header of a loop that the other side does not reach without passing the branch again
+    # enters the loop (LLVM tests a rotated loop's run-time bound before it). When both sides
+    # run into loops, the guarded loop is the one that the other side skips, and the code
+    # after it reaches the other side's loop.
     function straight_header(s)
         for _ in 1:4
             haskey(bodies, s) && return s
-            length(K.succs[s]) == 1 || return 0
-            s = K.succs[s][1]
+            w = [x for (i, x) in enumerate(K.succs[s]) if warm_edge(K, s, i)]
+            length(w) == 1 || return 0
+            s = w[1]
         end
         return 0
     end
@@ -2943,10 +3389,17 @@ function walk(K::Kernel; trips = Dict{String, Int}(),
             p[b] .= (loopy[s1], loopy[s2])
         else
             h1, h2 = straight_header(s1), straight_header(s2)
-            (h1 > 0) == (h2 > 0) && continue
-            h, o = h1 > 0 ? (h1, s2) : (h2, s1)
+            if h1 > 0 && h2 > 0
+                h1 == h2 && continue
+                skip1, skip2 = !reaches(s2, h1, b), !reaches(s1, h2, b)
+                skip1 == skip2 && continue
+                h, o = skip1 ? (h1, s2) : (h2, s1)
+            else
+                (h1 > 0) == (h2 > 0) && continue
+                h, o = h1 > 0 ? (h1, s2) : (h2, s1)
+            end
             (b in bodies[h] || trip[h] < 1 || reaches(o, h, b)) && continue
-            p[b] .= (h1 > 0, h2 > 0)
+            p[b] .= (h == h1, h == h2)
         end
         guessed[b] = false
         push!(entered, b)
@@ -3004,10 +3457,27 @@ function walk(K::Kernel; trips = Dict{String, Int}(),
     trace = Int32[]
     # divergent branches: (reconvergence block, side still to run, active lanes outside the
     # branch and on that side)
-    pending = Tuple{Int, Int, Float32, Float32}[]
+    pending = Tuple{Int, Int, Float32, Float32, Int}[]
+    # per pending branch: the blocks its first side ran, and the call depth of the branch
+    ran = BitSet[]
+    depth = Int[]
     act = 1.0f0  # fraction of the warp's lanes active
     rejoin = zeros(Int, nb)      # divergent branches that reconverge within their loop
     foreach(((b, m),) -> loops_of[m] == loops_of[b] && (rejoin[b] = m), K.merges)
+    # A data-dependent branch left at its guess is a lane test whose lanes agree in `g`
+    # independent groups (`diverge`): a warp runs side i alone when all its groups take it
+    # (P(i)^g), else both sides, the lanes in proportion (SIMT), by error diffusion over the
+    # three outcomes.
+    g = lane_groups(diverge)
+    dsplit = falses(nb)
+    g > 1 && for (b, m) in K.dmerges
+        loops_of[m] == loops_of[b] && rejoin[b] == 0 && guessed[b] &&
+            (rejoin[b] = m; dsplit[b] = true)
+    end
+    dcredit = zeros(3, nb)
+    # entering side s of a branch at block x: a loop header entered from outside its loop
+    # starts its trips
+    enter!(x, s) = (haskey(bodies, s) && !(x in bodies[s]) && (iter[s] = 0); s)
     # this warp's side of the branches that send the warps of a block different ways
     wside = zeros(UInt8, nb)
     warp === nothing || for (b, (side, m)) in K.wsplit
@@ -3021,10 +3491,28 @@ function walk(K::Kernel; trips = Dict{String, Int}(),
     b = 1
     while true
         # at a reconvergence block, run the divergent branch's other side first
+        # a later side of a data-dependent split (`diverge`) that reaches a block its branch's
+        # first side ran joins it there: on to the rejoin block of the outermost such branch
+        j = findfirst(
+            i -> pending[i][5] > 0 && pending[i][2] == 0 && depth[i] == length(returns) &&
+                b in ran[i],
+            eachindex(pending),
+        )
+        if j !== nothing
+            b = pending[j][1]
+            for _ in (j + 1):length(pending)
+                act = pending[end][3]
+                pop!(pending); pop!(ran); pop!(depth)
+            end
+        end
         while !isempty(pending) && b == pending[end][1]
-            m, s2, a0, a2 = pending[end]
-            s2 > 0 && s2 != m ? (pending[end] = (m, 0, a0, a2); b = s2; act = a2) :
-            (pop!(pending); act = a0)
+            m, s2, a0, a2, x = pending[end]
+            s2 > 0 && s2 != m ?
+            (pending[end] = (m, 0, a0, a2, x); b = x > 0 ? enter!(x, s2) : s2; act = a2) :
+            (pop!(pending); pop!(ran); pop!(depth); act = a0)
+        end
+        for i in eachindex(pending)
+            pending[i][2] > 0 && depth[i] == length(returns) && push!(ran[i], b)
         end
         push!(trace, b)
         active === nothing || push!(active, act)
@@ -3043,11 +3531,28 @@ function walk(K::Kernel; trips = Dict{String, Int}(),
         end
         h = leaves[b]
         if h == 0 && rejoin[b] > 0  # lanes split: the warp runs both sides
-            f = get(K.lanes, b, UInt8[32])
-            f = act * Float32(f[mod1(something(warp, 1), length(f))] / 32)
-            push!(pending, (rejoin[b], succ[2], act, act - f))
+            if dsplit[b]
+                guesses[b] == 0 && push!(first_guess, b)
+                guesses[b] += 1
+                q = p[b] ./ max(sum(p[b]), eps())
+                alone = (q[1]^g, q[2]^g)
+                both = max(0.0, 1 - alone[1] - alone[2])
+                cr = view(dcredit, :, b)
+                cr .+= (alone[1], alone[2], both)
+                k = argmax(cr)
+                cr[k] -= 1
+                k < 3 && (b = enter!(b, succ[k]); continue)
+                f = act * Float32(clamp((q[1] - alone[1]) / max(both, eps()), 0, 1))
+            else
+                f = get(K.lanes, b, UInt8[32])
+                f = act * Float32(f[mod1(something(warp, 1), length(f))] / 32)
+            end
+            # (the branch block of a data-dependent split, 0 for a lane test)
+            push!(pending, (rejoin[b], succ[2], act, act - f, dsplit[b] ? b : 0))
+            push!(ran, BitSet())
+            push!(depth, length(returns))
             act = f
-            b = succ[1]
+            b = dsplit[b] ? enter!(b, succ[1]) : succ[1]
             continue
         end
         resize!(ok, length(succ))
@@ -3090,6 +3595,10 @@ function walk(K::Kernel; trips = Dict{String, Int}(),
             "`conds`/`probs`), left after $(trip[h]) trips",
         )
     end
+    notes !== nothing && any(dsplit) && push!(notes,
+        "$(count(dsplit)) $LANESPLIT of warps " *
+        (isinf(g) ? "always (`diverge = true`)" :
+         "unless all $(isinteger(g) ? Int(g) : g) lane groups agree (`diverge`)"))
     if notes !== nothing && !isempty(first_guess)
         n = Dict{String, Int}()
         for b in first_guess
@@ -3386,9 +3895,14 @@ function spill(K::Kernel, cap::Integer; remat = false)
     R.alias = K.alias
     R.steps = K.steps
     R.lanes = K.lanes
+    R.dmerges = K.dmerges
     R.walks = K.walks
     R.extent1 = K.extent1
+    R.rereads = K.rereads
+    R.combine = K.combine
     R.syncs = K.syncs
+    R.guards = K.guards
+    R.bsyncs = K.bsyncs
     for r in K.blocks
         first_op = length(R.cls) + 1
         for k in r
@@ -3475,6 +3989,18 @@ const NPHASE = 8  # traces of a kernel whose blocks take different sides of a br
 # layers of a column)
 const LOOPS = Dict(:few => 4, :short => 16, :long => 64)
 
+# Independent groups of lanes per warp that decide a data-dependent branch whose
+# probability is a guess, with `diverge` unset: 1, one side per visit (2 groups match Nsight
+# Compute's instructions per warp of ClimaAtmos' microphysics kernels but not their times on
+# kernels outside development; `diverge = 2` opts in).
+const LANE_GROUPS = 1
+const LANESPLIT = "data-dependent branches split the lanes"
+
+lane_groups(diverge) =
+    diverge === nothing ? Float64(LANE_GROUPS) : diverge === true ? Inf : diverge === false ? 1.0 :
+    diverge isa Real && diverge >= 1 ? Float64(diverge) :
+    error("diverge must be true, false, nothing or a number of lane groups >= 1")
+
 loops_trip(loops) =
     loops === nothing ? nothing :
     get(() -> error("loops must be :few, :short, :long or nothing"), LOOPS, loops)
@@ -3506,6 +4032,12 @@ struct Prediction
     # misses per warp
     icache::NamedTuple{(:code_bytes, :l0_misses, :l1_misses), Tuple{Int, Float64, Float64}}
     notes::Vector{String}
+
+    # warp cycles per issued op by state (sum: Nsight's warp cycles per issued instruction):
+    # `:issue` (selected), `:not_selected` (ready while another warp issued), else what the
+    # warp waited for (the `stalls` reasons)
+    warp_cpi::Vector{Pair{Symbol, Float64}}
+    dram_latency::Float64                   # cycles (loaded: see `loaded`)
 end
 
 """
@@ -3517,7 +4049,7 @@ end
              default_trip = 1, sim_waves = 3, reorder = false, hit_levels = true,
              scoreboards = 6, loaded = true, load_hits = Dict(), clock_ghz = 0,
              launch_us = 2.0, cache = :cold, gather = :local, loops = nothing,
-             inner_extent = nothing) -> Prediction
+             inner_extent = nothing, extrapolate = true, diverge = nothing) -> Prediction
 
 Simulate one SM running `cld(blocks, n_sm)` blocks of `threads` threads (`blocks = 0`:
 one wave; pass the blocks that have work); residency is `occupancy(device, threads, regs,
@@ -3527,19 +4059,24 @@ launch statistics (`spill(K, 255)[2].peak` bounds `regs` from above).
 Control flow (each guess is listed in `notes`): `trips` (loop header label => runs of the
 header; a loop tested at its top runs its body one time fewer), `conds` (branch predicate
 => P(true)), `probs` ((from, to) labels => probability). A loop that `trips` does not name
-runs its count inferred from constants, else `default_trip` (1). Set `trips` for the
+runs its count inferred from constants, else, when `probs`/`conds` give all its exits,
+1 / P(exit per iteration) (e.g. from Nsight Compute's executed instructions per SASS
+line), else `default_trip` (1). Set `trips` for the
 kernel's outermost loop whenever its count is run-time data (a grid-stride loop, a matmul's
 inner dimension): unset, it runs once.
 
 Memory: `hits` (fractions of global loads served by L1/L2/DRAM; from Nsight Compute: L1 =
 1 - L2 sectors read from L1 / L1 load sectors, DRAM = DRAM read bytes / L1 load bytes; not
 `lts__t_sector_hit_rate`, which counts stores), `store_dram` (fraction of stored bytes
-written to DRAM, and of partially written sectors read first), `coalescing` (multiplies the
+written to DRAM, and of partially written sectors read first; on sm_80 at most the bytes
+that L2 write combining leaves, `Kernel.combine`), `coalescing` (multiplies the
 bytes of every global access beyond the sectors its warp touches, `Kernel.sectors`),
 `shared_ways` (mean bank-conflict degree), `load_hits` (static op index of a load => hits,
-e.g. `(l1 = 1, l2 = 0, dram = 0)` for a value a prefetch made ready).
+e.g. `(l1 = 1, l2 = 0, dram = 0)` for a value a prefetch made ready). A load that re-reads
+sectors that earlier loads of its loop iteration read (`Kernel.rereads`) keeps them in L1,
+or in L2 beyond the L1 (note `re-read sectors`); `hits` covers the other loads.
 
-Four flags describe what the kernel alone cannot show; decide them from the algorithm and
+Five flags describe what the kernel alone cannot show; decide them from the algorithm and
 the kernel's place in the program (the skill's decision tables), never from measured times:
 - `cache = :warm`: the inputs were just touched by preceding kernels and the kernel's
   data fits in half the L2: DRAM loads hit L2 and stores stay there (`store_dram = 0`).
@@ -3553,18 +4090,29 @@ the kernel's place in the program (the skill's decision tables), never from meas
   launch: the run-time sizes that the thread index is divided by are 1 in the footprints,
   and loads take their L1 hits from the sectors the block already touched instead of
   `hits.l1`.
+- `diverge = true`: the lanes of a warp disagree on the data-dependent branches that
+  `conds`/`probs` leave unset (neighboring points in different regimes): each warp runs
+  both sides, half its lanes each, until they rejoin (the upper bracket of the work;
+  unset or `false`, a warp takes one side per visit). A number g: the lanes agree in g
+  independent groups, so a visit runs one side alone when all groups take it (1/2^g each
+  at 50/50), else both sides, the lanes in proportion.
 
 Mechanism switches (report each): `reorder = true | n` (list-schedule IR blocks, with at
 most `n` values live; SASS order is exact), `hit_levels` (false: hits-weighted mean
 latency per load), `scoreboards` (dependency barriers per warp; 0: unlimited), `loaded`
-(DRAM latency rising with utilization up to `lat.dram_loaded`), `icache` (instruction
+(the DRAM latency plus `lat.dram_queue` u / (1 - u) at the run's DRAM utilization u, at
+most `lat.dram_loaded`; `p.dram_latency` reports it), `icache` (instruction
 fetch misses), `stagger` (cycles between resident blocks' starts), `spills` (allocate
-`regs` registers and insert `STL`/`LDL`, see [`spill`](@ref); `remat` recomputes,
-`local_hits` places the local traffic, default L1 if it fits beside the shared memory),
-`expansion` (issue slots per modeled op, e.g. SASS count / `sum(values(op_counts(K)))`).
+`regs` registers and insert `STL`/`LDL`, see [`spill`](@ref); `remat` recomputes),
+`local_hits` (where local memory hits; default: L1 for the share of the resident
+threads' frames that fits beside the shared memory, L2 for the share of the rest that
+fits in half the L2 with the other SMs' frames, DRAM beyond), `expansion` (issue slots
+per modeled op, e.g. SASS count / `sum(values(op_counts(K)))`).
 `clock_ghz` is the SM clock of the run (Nsight Compute: `gpc__cycles_elapsed.avg.per_second`;
-0: the device's); `launch_us` is added per kernel; `sim_waves` waves of resident blocks are
-simulated before the steady state is extrapolated.
+0: the device's; the L2 and DRAM bandwidths stay fixed in bytes/s); `launch_us` is added
+per kernel; `sim_waves` waves of resident blocks are simulated before the steady state is
+extrapolated; `extrapolate = false` simulates every trip of a kernel beyond `SIM_OPS` ops
+(slow) instead of shortening its outermost loops.
 """
 function simulate(K::Kernel; threads::Integer, blocks::Integer = 0, device = :sm_80,
     regs = 0, shmem = 0,
@@ -3577,11 +4125,12 @@ function simulate(K::Kernel; threads::Integer, blocks::Integer = 0, device = :sm
     default_trip = 1, sim_waves = 3, reorder = false, hit_levels = true, scoreboards = 6,
     loaded = true,
     load_hits = Dict{Int, NamedTuple}(), clock_ghz = 0, launch_us = 2.0, cache = :cold,
-    gather = :local, loops = nothing, inner_extent = nothing)
+    gather = :local, loops = nothing, inner_extent = nothing, extrapolate = true,
+    diverge = nothing)
     args = (; threads, blocks, device, regs, shmem, blocks_per_sm, hits, store_dram,
         coalescing, shared_ways, spills, remat, local_hits, icache, stagger, expansion,
         conds, probs, sim_waves, reorder, hit_levels, scoreboards, loaded, load_hits,
-        clock_ghz, launch_us, cache, gather, loops, inner_extent)
+        clock_ghz, launch_us, cache, gather, loops, inner_extent, diverge)
     dev =
         device isa Device ? device :
         get(() -> error("device must be :sm_60, :sm_70, :sm_80 or a Device"), DEVICES,
@@ -3589,14 +4138,13 @@ function simulate(K::Kernel; threads::Integer, blocks::Integer = 0, device = :sm
     early = loops_trip(loops)
     default_trip = something(early, default_trip)
 
-    # DRAM latency under load: at most the device calibration (see below)
-    d0 = dev.lat.dram
-    loaded && (dev = with(dev; lat = (; dev.lat..., dram = dev.lat.dram_loaded)))
 
-    # the run's SM clock (the DRAM bandwidth is fixed in bytes/s)
+    # the run's SM clock: the L2 and DRAM bandwidths are fixed in bytes/s (a profiler locks
+    # the SM clock only; on the CI A100s Nsight Compute measures up to 2.9 TB/s of L2 sector
+    # traffic at 1.14 GHz, beyond 2008 B/clk at that clock)
     f = clock_ghz > 0 ? dev.clock_ghz / clock_ghz : 1.0
-    dev =
-        with(dev; clock_ghz = dev.clock_ghz / f, bw = (; dev.bw..., dram = f * dev.bw.dram))
+    dev = with(dev; clock_ghz = dev.clock_ghz / f,
+        bw = (; dev.bw..., l2 = f * dev.bw.l2, dram = f * dev.bw.dram))
     expansion >= 1 || error("expansion must be ≥ 1")
     notes = String[]  # the walk's guesses first: they change predictions
     # Blocks take the sides of thread-range splits in proportion (`phase`), e.g. the vertex
@@ -3604,7 +4152,7 @@ function simulate(K::Kernel; threads::Integer, blocks::Integer = 0, device = :sm
     # Warps that take different sides of `Kernel.wsplit` branches run their own traces: warp
     # i of block j runs traces[tmap[i, mod1(j, end)]].
     mixed = Ref(false)
-    wkw = (; trips, probs, conds, default_trip, early)
+    wkw = (; trips, probs, conds, default_trip, early, diverge)
     W = cld(threads, 32)
     sig(w) = [side[mod1(w, length(side))] for (side, _) in values(K.wsplit)]
     reps = Int[]  # a warp of each distinct signature
@@ -3636,25 +4184,56 @@ function simulate(K::Kernel; threads::Integer, blocks::Integer = 0, device = :sm
     end
     tmap = [(k - 1) * length(reps) + wsig[w] for w in 1:W, k in 1:nph]
     all(a -> all(>(0.5), a), acts) && empty!(acts)  # no side with at most half the lanes
-    # A simulation beyond SIM_OPS ops (its cost: the resident blocks' warp traces) runs 2
-    # and 4 trips of the kernel's outermost loop with the most trips, extrapolated linearly
-    # to its trips (two trips apart: a branch guessed at 50/50 alternates per trip).
+    # A simulation beyond SIM_OPS ops (its cost: the resident blocks' warp traces) shortens
+    # the kernel's outermost loops, the busiest first, until it fits: it runs them all at 2
+    # trips, then each at 4 with the others at 2 (two trips apart: a branch guessed at 50/50
+    # alternates per trip; 6 with lane groups, below), and adds each loop's cost per trip times its runs beyond 2. Sibling
+    # loops run one after the other, so their costs add (one simulation per loop, not one per
+    # combination of their counts, whose differences would multiply the simulations' noise by
+    # the product of the counts).
     work(tr) = sum(b -> length(K.blocks[b]), tr; init = 0)
     R1 = something(blocks_per_sm, occupancy(dev, threads, regs, shmem))
     nsim1 = min(cld(blocks == 0 ? R1 * dev.n_sm : blocks, dev.n_sm), sim_waves * R1)
     wk = work.(traces)
-    if nsim1 * sum(i -> wk[tmap[i, 1]], 1:W) > SIM_OPS[]
-        heads = [h for (_, h) in back_edges(K)]
-        outer = filter(h -> !any(g -> g != h && h in loop_body(K, g), heads), unique(heads))
-        n(h) = tripcount(K, h, trips, default_trip, early)
-        h = isempty(outer) ? 0 : argmax(n, outer)
-        if h > 0 && n(h) > 4
-            p1, p2 = (
-                simulate(K; args..., default_trip,
-                    trips = merge(trips, Dict(K.labels[h] => j))) for j in (2, 4)
-            )
-            return extrapolate(p1, p2, (n(h) - 2) / 2,
-                "simulated 2 and 4 trips of loop $(K.labels[h]), extrapolated to $(n(h))")
+    total = nsim1 * sum(i -> wk[tmap[i, 1]], 1:W)
+    if extrapolate && total > SIM_OPS[]
+        heads = unique(h for (_, h) in back_edges(K))
+        bodies = Dict(h => loop_body(K, h) for h in heads)
+        outer = filter(h -> !any(g -> g != h && h in bodies[g], heads), heads)
+        busiest = argmax(x -> wk[x], unique(tmap[:, 1]))
+        # header runs per entry and ops of each outermost loop in the busiest trace
+        cand = Tuple{Int, Float64, Int}[]
+        for h in outer
+            runs = entries = ops = prev = 0
+            for b in traces[busiest]
+                b == h && (runs += 1; (prev == 0 || !(prev in bodies[h])) && (entries += 1))
+                b in bodies[h] && (ops += length(K.blocks[b]))
+                prev = b
+            end
+            entries > 0 && runs / entries > 4 && push!(cand, (h, runs / entries, ops))
+        end
+        sort!(cand; by = last, rev = true)
+        chosen = empty(cand)
+        est = Float64(total)
+        # branches that split lanes by lane groups repeat their outcomes every 4 visits (1/4,
+        # 1/4 and 1/2 at 50/50 with 2 groups): their loops run 2 and 6 trips (4 apart)
+        apart = any(contains(LANESPLIT), notes) ? 4 : 2
+        for x in cand
+            est <= SIM_OPS[] && break
+            push!(chosen, x)
+            est -= total * x[3] / max(1, wk[busiest]) * (1 - (2 + apart) / x[2])
+        end
+        if !isempty(chosen)
+            short = Dict(K.labels[h] => 2 for (h, _, _) in chosen)
+            run(x) = simulate(K; args..., default_trip, trips = merge(trips, x),
+                extrapolate = false)
+            p0 = run(short)
+            ps = [run(merge(short, Dict(K.labels[h] => 2 + apart))) for (h, _, _) in chosen]
+            note = "simulated 2 and $(2 + apart) trips of loop" * (length(chosen) > 1 ? "s " : " ") *
+                   join(("$(K.labels[h]) (of $(round(n; digits = 1)))" for (h, n, _) in chosen), ", ") *
+                   ", extrapolated per trip"
+            return GPUPerfModel.extrapolate(p0, ps, [(n - 2) / apart for (_, n, _) in chosen],
+                note, 1 / (dev.clock_ghz * 1e3), launch_us)
         end
     end
     seen = sum(b -> length(K.blocks[b]), reduce(union!, traces; init = BitSet()); init = 0)
@@ -3667,6 +4246,8 @@ function simulate(K::Kernel; threads::Integer, blocks::Integer = 0, device = :sm
 
     # Per-load hit overrides by parsed op (`Kernel.orig` survives spills and reorder).
     vhits = Dict{Int32, NamedTuple{(:l1, :l2, :dram), NTuple{3, Float64}}}()
+    vtraffic = empty(vhits)  # where they differ: the levels that move a load's sectors
+    vreread = Dict{Int32, Tuple{Float64, Float64, Int32}}()  # re-read L1, L2 shares, earlier load
     for (k, hh) in load_hits
         CLASSES[K.cls[k]] in (:LDG, :LDL, :ATOM) && K.dst[k] > 0 ||
             error("load_hits key $k is not a load with a result")
@@ -3719,7 +4300,7 @@ function simulate(K::Kernel; threads::Integer, blocks::Integer = 0, device = :sm
     # evicts each before its next use); misses go to L2 and DRAM in the proportion of `hits`.
     # `hits` stays the fraction over all global loads where it can: the other loads get the
     # L1 hits that these loads do not take (none if they take more).
-    if !isempty(K.walks) && h.l1 < 1
+    if (!isempty(K.walks) || !isempty(K.rereads)) && h.l1 < 1
         visits = zeros(Int, length(K.blocks))  # by the warps' traces
         for (t, tr) in enumerate(traces)
             nw = count(==(t), tmap)
@@ -3732,10 +4313,10 @@ function simulate(K::Kernel; threads::Integer, blocks::Integer = 0, device = :sm
         end
         reused =
             sum(k -> haskey(n, k) ? (K.lines[k] > 0 ? K.lines[k] : K.bytes[k] / 4) : 0.0,
-                keys(K.walks))
+                keys(K.walks); init = 0.0)
         miss = h.l2 + h.dram
         wl = wn = 0.0
-        if 128 * reused * R * W <= dev.l1_bytes - R * shmem
+        if 128 * reused * R * W <= l1_room(dev, R, shmem)
             for (k, (δ, hd)) in K.walks
                 haskey(n, k) || continue
                 m =
@@ -3748,12 +4329,48 @@ function simulate(K::Kernel; threads::Integer, blocks::Integer = 0, device = :sm
                 wn += n[k]
             end
         end
+        nwalk = wn > 0 ? count(k -> haskey(n, k), keys(K.walks)) : 0
+        # Re-reads (`Kernel.rereads`) of sectors that earlier loads of the iteration read stay
+        # in L1 when the resident threads read fewer bytes in between than the L1 holds beside
+        # the shared memory (LRU): no traffic, and ready with the earlier load's value (no
+        # sooner than an L1 hit); else in L2 when all SMs' resident threads read fewer bytes
+        # in between than half the L2 holds (L2 latency, no DRAM traffic); the load's other
+        # sectors draw their level from `hits`.
+        room = l1_room(dev, R, shmem) / (threads * R)
+        room2 = get(L2_BYTES, dev.sm, L2_BYTES[80]) / 2 /
+                (min(dev.n_sm, cld(nblk, R)) * threads * R)
+        rl = rn = 0.0
+        nr = 0
+        lsplit(x) = (; l1 = x, l2 = (1 - x) * h.l2 / miss, dram = (1 - x) * h.dram / miss)
+        for (k, (ns, ds, dm, src)) in K.rereads
+            haskey(n, k) && !haskey(vhits, k) || continue
+            s = count(<=(room), ds) / ns
+            s2 = count(d -> room < d <= room2, ds) / ns
+            m = count(<=(room), dm) / ns
+            s + m > h.l1 || s2 > 0 && h.dram > 0 || continue
+            l1 = max(h.l1, s + m)
+            x2 = min(s2, 1 - l1)
+            vhits[k] = (; l1 = NaN, l2 = NaN, dram = NaN)  # see `vreread`
+            vtraffic[k] = (; l1, l2 = x2 + (1 - l1 - x2) * h.l2 / miss,
+                dram = (1 - l1 - x2) * h.dram / miss)
+            vreread[k] = (s, x2, src > 0 ? K.dst[src] : Int32(0))
+            s = l1
+            wl += n[k] * s
+            wn += n[k]
+            rl += n[k] * s
+            rn += n[k]
+            nr += 1
+        end
         rest = sum(values(n); init = 0.0) - wn
         l1 = rest > 0 ? clamp((h.l1 * (rest + wn) - wl) / rest, 0.0, h.l1) : h.l1
         h = (; l1, l2 = (1 - l1) * h.l2 / miss, dram = (1 - l1) * h.dram / miss)
-        wn > 0 && push!(notes,
-            "$(count(k -> haskey(n, k), keys(K.walks))) loads reuse lines across loop " *
-            "iterations: L1 hits after the first touch")
+        nwalk > 0 && push!(notes,
+            "$nwalk loads reuse lines across loop iterations: L1 hits after the first touch")
+        rn > 0 && push!(notes,
+            "$nr loads re-read sectors that earlier loads of their iteration read: no " *
+            "L2 traffic for $(round(Int, 100rl / sum(values(n))))% of the global loads " *
+            "(L1 beside the shared memory $(round(Int, room)) B/thread, half the L2 " *
+            "$(round(Int, room2)) B/thread)")
     end
     reorder isa Bool && !reorder ||
         (
@@ -3773,15 +4390,24 @@ function simulate(K::Kernel; threads::Integer, blocks::Integer = 0, device = :sm
             "LDL, $(st.remat) recomputed values per thread (static)",
         )
     end
+    # Local memory (the spill area, or the SASS stack frame) of the resident threads shares
+    # the L1 beside the shared memory, and half the L2 (the other half holds global data) with
+    # the resident threads of the other SMs; accesses hit in each the share of the footprint
+    # that fits (its lines are about equally likely to be reused), the rest goes to DRAM.
     if local_hits === nothing
         lb = 4words + K.frame
-        fits = lb * threads * R <= dev.l1_bytes - R * shmem
-        local_hits =
-            fits ? (l1 = 1.0, l2 = 0.0, dram = 0.0) : (l1 = 0.0, l2 = 1.0, dram = 0.0)
+        f1 = lb * threads * R
+        c1 = l1_room(dev, R, shmem)
+        l1 = f1 <= c1 ? 1.0 : c1 / f1
+        f2 = f1 * min(dev.n_sm, cld(nblk, R))
+        c2 = get(L2_BYTES, dev.sm, L2_BYTES[80]) / 2
+        l2 = (1 - l1) * (f2 <= c2 ? 1.0 : c2 / f2)
+        local_hits = (; l1, l2, dram = 1 - l1 - l2)
+        pc(x) = round(Int, 100x)
         lb > 0 && push!(
             notes,
-            "local memory $lb B/thread × $(threads * R) resident threads " *
-            (fits ? "fits L1" : "exceeds L1: L2 hits"),
+            "local memory $lb B/thread × $(threads * R) resident threads: " *
+            (l1 == 1 ? "fits L1" : "L1 $(pc(l1))%, L2 $(pc(l2))%, DRAM $(pc(1 - l1 - l2))%"),
         )
     end
     hl = map(Float64, (; local_hits.l1, local_hits.l2, local_hits.dram))
@@ -3798,6 +4424,8 @@ function simulate(K::Kernel; threads::Integer, blocks::Integer = 0, device = :sm
         hit_levels,
         scoreboards,
         vhits,
+        vtraffic,
+        vreread,
         gather,
     )
     go(dev) =
@@ -3806,13 +4434,32 @@ function simulate(K::Kernel; threads::Integer, blocks::Integer = 0, device = :sm
             dram_bw = dev.bw.dram / min(dev.n_sm, nblk))
     sim = go(dev)
 
-    # ... and 1/(1 - u) times the unloaded latency beyond L2 at a DRAM utilization u
-    u = get(sim.busy, :dram, 0.0) / sim.t_end
-    l = dev.lat.l2 + (d0 - dev.lat.l2) / (1 - min(u, 0.99))
-    if loaded && l < dev.lat.dram
-        dev = with(dev; lat = (; dev.lat..., dram = l))
-        push!(notes, "DRAM latency $(round(Int, l)) cycles at $(round(Int, 100u))% use")
-        sim = go(dev)
+    # DRAM latency under load (`loaded`): the unloaded latency plus `dram_queue` u / (1 - u)
+    # at the run's DRAM utilization u (of the achievable bandwidth), at most `dram_loaded`.
+    # u falls as the latency lengthens the run: iterate to their fixed point (secant step).
+    if loaded && dev.lat.dram_queue > 0
+        unloaded = dev
+        use(s) = min(get(s.busy, :dram, 0.0) / s.t_end, 0.99)
+        law(u) = min(unloaded.lat.dram + unloaded.lat.dram_queue * u / (1 - u),
+            unloaded.lat.dram_loaded)
+        at(l) = with(unloaded; lat = (; unloaded.lat..., dram = l))
+        l1 = unloaded.lat.dram
+        l2 = law(use(sim))
+        l = l1
+        if abs(l2 - l1) > 0.03l1
+            s2 = go(at(l2))
+            l3 = law(use(s2))
+            l, sim = l2, s2
+            if abs(l3 - l2) > 0.03l2
+                g1, g2 = l2 - l1, l3 - l2
+                l = g2 == g1 ? l3 :
+                    clamp(l2 - g2 * (l2 - l1) / (g2 - g1), extrema((l1, l2, l3))...)
+                sim = go(at(l))
+            end
+            dev = at(l)
+            push!(notes,
+                "DRAM latency $(round(Int, l)) cycles at $(round(Int, 100use(sim)))% use")
+        end
     end
     lat1 = run_sm(
         K,
@@ -3863,7 +4510,14 @@ function simulate(K::Kernel; threads::Integer, blocks::Integer = 0, device = :sm
             l0_misses = sim.miss0 / (sim.blocks_done * W),
             l1_misses = sim.miss1 / (sim.blocks_done * W),
         ),
-        notes)
+        notes,
+        sort(
+            [
+                (i <= length(REASONS) ? REASONS[i] : :not_selected) =>
+                    x / sim.wstate[R_ISSUE] for (i, x) in enumerate(sim.wstate) if x > 0
+            ];
+            by = last, rev = true),
+        dev.lat.dram)
 end
 
 # The kernel with `inner_extent = 1` (see `simulate`): its accesses take their footprints
@@ -3875,6 +4529,7 @@ function extent1_kernel(K::Kernel, h, vhits, gather)
     K = Kernel((getfield(K, f) for f in fieldnames(Kernel))...)
     (K.sectors, K.partial, K.waves, K.lines) =
         copy.((K.sectors, K.partial, K.waves, K.lines))
+    K.combine = empty(K.combine)
     miss = h.l2 + h.dram
     for k in eachindex(K.cls)
         o = get(K.extent1, K.orig[k], nothing)
@@ -3900,8 +4555,7 @@ const SIM_OPS = Ref(2 * 10^6)
 
 # natural loop body of header h (kernel loops)
 function loop_body(K, h)
-    preds = [Int[] for _ in K.blocks]
-    foreach(b -> foreach(s -> push!(preds[s], b), K.succs[b]), eachindex(K.blocks))
+    preds = warm_preds(K)
     body = Set([h])
     work = [u for (u, g) in back_edges(K) if g == h]
     while !isempty(work)
@@ -3910,16 +4564,25 @@ function loop_body(K, h)
     return body
 end
 
-# p1 + m (p2 - p1) for the additive parts of two predictions; p2's shares and notes
-lin(a, b, m) = a + m * (b - a)
-function extrapolate(p1, p2, m, note)
-    lin_pairs(x, y) = [k => lin(get(Dict(x), k, 0.0), v, m) for (k, v) in y]
-    return Prediction(p2.device, lin(p1.time_us, p2.time_us, m),
-        lin(p1.cycles_sm, p2.cycles_sm, m), lin(p1.cycles_block, p2.cycles_block, m),
-        lin(p1.cycles_warp, p2.cycles_warp, m), p2.blocks_per_sm, p2.blocks_total_per_sm,
-        p2.binding, p2.stalls, p2.util, lin_pairs(p1.bounds, p2.bounds),
-        Dict(k => round(Int, lin(get(p1.counts, k, 0), v, m)) for (k, v) in p2.counts),
-        p2.phases, p2.icache, [p2.notes; note])
+# p0 + Σ m_i (p_i - p0) for the additive parts of the predictions of the shortened loops
+# (`ps[i]`: loop i at 4 or 6 trips, the others at 2; `ms[i]`: its runs beyond 2, over the
+# trips that `ps[i]` adds), each difference at least 0; the shares and notes of the loop that
+# adds the most. The time is never below a unit's busy time.
+function extrapolate(p0, ps, ms, note, us_per_cycle, launch_us)
+    add(f) = f(p0) + sum(m * max(0.0, f(p) - f(p0)) for (p, m) in zip(ps, ms); init = 0.0)
+    pairs(f) = (
+        ks = unique([first.(f(p0)); (first.(f(p)) for p in ps)...]);
+        [k => add(q -> get(Dict(f(q)), k, 0.0)) for k in ks]
+    )
+    top = ps[argmax(i -> ms[i] * (ps[i].cycles_sm - p0.cycles_sm), eachindex(ps))]
+    bounds = sort(pairs(q -> q.bounds); by = last, rev = true)
+    T = max(add(q -> q.cycles_sm), maximum(last(b) for b in bounds if first(b) != :latency))
+    return Prediction(top.device, T * us_per_cycle + launch_us, T,
+        add(q -> q.cycles_block), add(q -> q.cycles_warp), top.blocks_per_sm,
+        top.blocks_total_per_sm, top.binding, top.stalls, top.util, bounds,
+        Dict(k => round(Int, add(q -> Float64(get(q.counts, k, 0)))) for
+             k in union(keys(p0.counts), (keys(p.counts) for p in ps)...)),
+        top.phases, top.icache, [top.notes; note], top.warp_cpi, top.dram_latency)
 end
 
 # dynamic ops per thread, the mean over the warps of `tmap`
@@ -3931,7 +4594,8 @@ function op_mean(K, traces, tmap)
     return Dict(c => round(Int, v / length(tmap)) for (c, v) in n)
 end
 
-const C_XU, C_SHFL, C_BAR, C_ADU, C_S2R = map(c -> CID[c], (:XU, :SHFL, :BAR, :ADU, :S2R))
+const C_XU, C_SHFL, C_BAR, C_ADU, C_S2R, C_BRA =
+    map(c -> CID[c], (:XU, :SHFL, :BAR, :ADU, :S2R, :BRA))
 
 const C_LDG, C_STG, C_LDS, C_STS = map(c -> CID[c], (:LDG, :STG, :LDS, :STS))
 
@@ -3998,8 +4662,11 @@ struct Op
     hv::Int32
     partial::Float32
     b::Float64
+    bd::Float64     # DRAM bytes of a full-lane access (stores: after L2 write combining)
     o::Float64
     ln::Float64
+    g::Int32        # the guard predicate's value (0: none)
+    gap::Float64    # cycles from its issue to the warp's next issue (0: none)
 end
 
 # ready time, stall reason, dependency barrier (0: none) and that barrier's generation when it
@@ -4039,11 +4706,13 @@ mutable struct SM
     const lat_dram::Float64
     const lat_shared::Float64
     const lat_con::Float64
+    const lat_guard::Float64
     const h::Hits
     const hl::Hits
     const hvs::Vector{Hits}
+    const hvt::Vector{Hits}
+    const hrr::Vector{Tuple{Float64, Float64, Int32}}
     const store_dram::Float64
-    const coalescing::Float64
     const icache::Bool
     const hit_levels::Bool
     const scoreboards::Int
@@ -4090,6 +4759,7 @@ mutable struct SM
     const wmax::Vector{Float64}
     const wstart::Vector{Float64}
     const fready::Vector{Float64}
+    const gate::Vector{Float64}
     const atbar::Vector{Bool}
     const done::Vector{Bool}
     const ready::Vector{Ready}
@@ -4122,6 +4792,11 @@ mutable struct SM
     warp_time::Float64
     miss0::Int
     miss1::Int
+
+    # by resident warp: the cycle after its last issue; warp cycles by state (REASONS, then
+    # not selected)
+    const tnext::Vector{Float64}
+    const wstate::Vector{Float64}
 end
 
 warps(S::SM, slot) = ((slot - 1) * S.W + 1):(slot * S.W)
@@ -4265,13 +4940,43 @@ function settle!(S::SM, w, t)
 end
 
 # warp w ran its trace; the last warp of a block ends it and starts the next block in its slot
+# Release the warps of block `slot` at a barrier: the arrival of warp w at barrier op k at
+# cycle t completed it.
+function release!(S::SM, slot, t, k, w)
+    @inbounds begin
+        rel = t + S.lat[C_BAR]
+        for v in warps(S, slot)
+            S.atbar[v] = false
+            S.blocked[v] = max(S.blocked[v], rel)
+            warp_ready!(S, v)
+        end
+        S.arrived[slot] = 0
+        S.phase_blk[k] == 0 &&
+            (S.phase_blk[k] = S.traces[S.tr[w]][S.pos[w]]; push!(S.phase_order, k))
+        S.phase[k + 1] = S.phase[k + 1] + rel - S.last_rel[slot]
+        S.last_rel[slot] = rel
+    end
+end
+
 function warp_done!(S::SM, w, t)
     @inbounds begin
         S.done[w] = true
         S.wmax[w] = max(t + 1, S.wmax[w])
         S.warp_time += S.wmax[w] - S.wstart[w]
         slot = (w - 1) ÷ S.W + 1
-        if (S.alive[slot] -= 1) == 0
+        S.alive[slot] -= 1
+        # an exited warp no longer counts at its block's barrier (sm_70+): the waiting warps
+        # pass it once the others arrived
+        if S.alive[slot] > 0 && S.arrived[slot] == S.alive[slot]
+            v = findfirst(v -> S.atbar[v], warps(S, slot))
+            u = warps(S, slot)[v]
+            k = S.pc[u] - 1  # its barrier op (free ops after it may have been skipped)
+            while k > 1 && S.ops[k].cls != C_BAR
+                k -= 1
+            end
+            release!(S, slot, t, k, u)
+        end
+        if S.alive[slot] == 0
             fin = maximum(v -> S.wmax[v], warps(S, slot))
             S.finished += 1
             S.block_time += fin - S.bstart[slot]
@@ -4294,7 +4999,7 @@ function start_block!(S::SM, slot, t, j)
         S.sb_ready[:, w] .= -Inf
         S.sb_gen[:, w] .+= 0x1
         S.done[w] = S.atbar[w] = false
-        S.blocked[w] = S.wstart[w] = S.wmax[w] = t
+        S.blocked[w] = S.wstart[w] = S.wmax[w] = S.gate[w] = S.tnext[w] = t
         S.pos[w] = 1
         S.pc[w] = first(r)
         S.stop[w] = last(r)
@@ -4320,8 +5025,11 @@ end
     @inbounds begin
         e = S.blocked[w]
         r = e == S.wstart[w] ? R_IDLE : R_BAR
+        S.gate[w] > e && (e = S.gate[w]; r = R_WAIT + C_BRA)
         for j in op.srcs
-            rv, ry = vready(S, S.srcs[j], w)
+            v = S.srcs[j]
+            rv, ry = vready(S, v, w)
+            v == op.g && (rv += guard_delay(S, ry))
             rv > e && (e = rv; r = Int(ry))
         end
         S.fready[w] > e && (e = S.fready[w]; r = R_NOINST)
@@ -4329,6 +5037,15 @@ end
         S.ready[w] = Ready(e, r, S.crow[c], S.unit[c])
     end
     return
+end
+
+# A SASS op guarded by a predicate (a conditional branch, `@P0 IADD3 ...`) reads it
+# `lat.guard` cycles after its producer issued, rather than the producer's dependent latency
+# (an operand use, e.g. `SEL`); `why` (the value's stall reason) names the producer's class.
+@inline function guard_delay(S::SM, why)
+    c = Int(why) - R_WAIT
+    return 1 <= c < FIRST_MEM && !(c in (C_XU, C_SHFL, C_ADU, C_S2R)) ?
+           max(0.0, S.lat_guard - @inbounds(S.lat[c])) : 0.0
 end
 
 # earliest issue time and its reason of ready state x on scheduler s
@@ -4380,6 +5097,16 @@ function issue!(S::SM, w, s, t)
         k = S.pc[w]
         op = S.ops[k]
         c = op.cls
+        # the warp's cycles since its last issue: waiting for its operands (or fetch, gate),
+        # then for a pipe or SM unit, then not selected
+        rd = S.ready[w]
+        a = clamp(rd.e, S.tnext[w], t)
+        b = clamp(max(rd.e, S.con[rd.c, s]), S.tnext[w], t)
+        S.wstate[rd.r] += a - S.tnext[w]
+        S.wstate[S.conr[rd.c, s]] += b - a
+        S.wstate[end] += t - b
+        S.wstate[R_ISSUE] += 1
+        S.tnext[w] = t + 1
         if S.p1[c] > 0
             pp = Int(S.conr[S.crow[c], s]) - R_PIPE  # the second pipe if it is free first
             pipe_busy!(S, s, pp, t + S.occ[c])
@@ -4404,16 +5131,29 @@ function issue!(S::SM, w, s, t)
             shared = c == C_LDS || c == C_STS
             loc = c == C_LDL || c == C_STL
 
-            # An overridden load (see `load_hits`) takes its own mean latency; a prefetch
-            # fills one line of L2 per warp from DRAM with the DRAM fraction of the global
-            # loads, and waits for nothing.
+            # An overridden load (see `load_hits`) takes its own mean latency; a load that
+            # re-reads sectors of earlier loads (NaN override, see `Kernel.rereads`) draws its
+            # level from `hits` for its other sectors, moves only their bytes, and waits for
+            # the re-read ones until the earlier load's value is ready (at least the L1
+            # latency) or, beyond the L1, the L2 latency; a prefetch fills one line of L2 per warp from DRAM with the DRAM
+            # fraction of the global loads, and waits for nothing.
             ml, f2, fd =
-                op.hv > 0 ? (hv = S.hvs[op.hv]; (mlat(S, hv), hv.l2 + hv.dram, hv.dram)) :
+                op.hv > 0 && !isnan(S.hvs[op.hv].l1) ?
+                (hv = S.hvs[op.hv]; ht = S.hvt[op.hv]; (mlat(S, hv), ht.l2 + ht.dram, ht.dram)) :
                 c == C_LDG || c == C_LDL || c == C_ATOM ?
                 level!(S, loc ? S.lvl_credit_l : S.lvl_credit, w, loc ? S.hl : S.h) :
                 c == C_PREF ? (0.0, 1.0, S.h.dram) :
                 c == C_STL ? (0.0, S.hl.l2 + S.hl.dram, S.hl.dram) :
                 (0.0, 1.0, S.store_dram)
+            if op.hv > 0 && isnan(S.hvs[op.hv].l1)
+                ht = S.hvt[op.hv]
+                m2 = S.h.l2 + S.h.dram
+                f2 *= m2 > 0 ? (ht.l2 + ht.dram) / m2 : 0.0
+                fd *= S.h.dram > 0 ? ht.dram / S.h.dram : 0.0
+                (rs, r2, src) = S.hrr[op.hv]
+                rl = src > 0 ? max(S.lat_l1, vready(S, src, w)[1] - t) : S.lat_l1
+                ml = rs * rl + r2 * S.lat_l2 + (1 - rs - r2) * ml
+            end
 
             # the L1 sends a missing or stored line to L2 per cycle: a scattered access that
             # misses (or a store) takes one LSU cycle per line it touches
@@ -4434,15 +5174,17 @@ function issue!(S::SM, w, s, t)
                 delay = 0.0
                 if f2 > 0
                     st = max(S.q_l2, t)
-                    S.q_l2 = st + f2 * b * S.coalescing / S.l2_bw
+                    S.q_l2 = st + f2 * b / S.l2_bw
                     addbusy!(S, U_L2, S.q_l2 - st)
                     st - t > delay && (delay = st - t; y = UInt8(R_L2))
                 end
-                # a partially written sector is first read from DRAM (read-modify-write)
+                # a partially written sector is first read from DRAM (read-modify-write); a
+                # store's DRAM bytes are at most what L2 write combining leaves (`op.bd`)
                 if fd > 0
                     st = max(S.q_dram, t)
                     S.q_dram =
-                        st + fd * (b * S.coalescing + 32 * a * op.partial) / S.dram_bw
+                        st + (min(fd * b, a < 1 ? max(32.0, a * op.bd) : op.bd) +
+                         fd * 32 * a * op.partial) / S.dram_bw
                     addbusy!(S, U_DRAM, S.q_dram - st)
                     st - t > delay && (delay = st - t; y = UInt8(R_DRAM))
                 end
@@ -4452,27 +5194,14 @@ function issue!(S::SM, w, s, t)
         if c == C_BAR
             slot = (w - 1) ÷ S.W + 1
             S.atbar[w] = true
-            if (S.arrived[slot] += 1) == S.alive[slot]  # last arrival releases the block
-                rel = t + S.lat[c]
-                for v in warps(S, slot)
-                    S.atbar[v] = false
-                    S.blocked[v] = max(S.blocked[v], rel)
-                    warp_ready!(S, v)
-                end
-                S.arrived[slot] = 0
-                S.phase_blk[k] == 0 &&
-                    (
-                        S.phase_blk[k] = S.traces[S.tr[w]][S.pos[w]];
-                        push!(S.phase_order, k)
-                    )
-                S.phase[k + 1] = S.phase[k + 1] + rel - S.last_rel[slot]
-                S.last_rel[slot] = rel
-            end
+            # last arrival releases the block
+            (S.arrived[slot] += 1) == S.alive[slot] && release!(S, slot, t, k, w)
         end
         for d in (op.dst, op.dst2)
             d > 0 && (S.vs[d, w] = VState(x, y, 0, 0))
         end
         op.track && track!(S, w, t, x, y, op)
+        op.gap > 0 && (S.gate[w] = t + op.gap)
         S.wmax[w] = max(S.wmax[w], x, t + 1)
         S.pc[w] = k + 1
     end
@@ -4483,7 +5212,8 @@ end
 function run_sm(K, dev, traces, acts, tmap, W, R, nsim; h, hl, store_dram, coalescing,
     shared_ways,
     icache, stagger, expansion, hit_levels, scoreboards, l2_bw, dram_bw,
-    vhits = Dict{Int32, Hits}(), gather = :local)
+    vhits = Dict{Int32, Hits}(), vtraffic = Dict{Int32, Hits}(),
+    vreread = Dict{Int32, Tuple{Float64, Float64, Int32}}(), gather = :local)
     nc = length(CLASSES)
     ns = dev.n_sched
     nw = R * W
@@ -4535,6 +5265,8 @@ function run_sm(K, dev, traces, acts, tmap, W, R, nsim; h, hl, store_dram, coale
     nl0, nl1 = Int(code ÷ ic.line0) + 1, Int(code ÷ ic.line1) + 1  # lines of code
     index = Dict{Int, Int}()  # constant-bank line key => L1 cache index
     hvs = Hits[]
+    hvt = Hits[]  # the levels that move its sectors (`vtraffic`)
+    hrr = Tuple{Float64, Float64, Int32}[]  # re-read L1, L2 shares, earlier load (`vreread`)
     ops = Vector{Op}(undef, nk)
     for k in 1:nk
         c = K.cls[k]
@@ -4543,16 +5275,23 @@ function run_sm(K, dev, traces, acts, tmap, W, R, nsim; h, hl, store_dram, coale
         ind = K.sectors[k] < 0 && gather === :scattered
         s = abs(K.sectors[k])
         b = !mem ? 0.0 : ind ? 1024.0 : isfinite(s) && s > 0 ? 32.0 * s : K.bytes[k] * 32.0
+        # `coalescing` scales global accesses only (local memory interleaves the lanes' words)
+        c in (C_LDG, C_STG, C_ATOM, C_PREF) && (b *= coalescing)
 
         # a global access takes the L1 data path for its bytes, or one cycle per bank pass
         o =
             c == C_ADU ? occ[c] * max(1.0, K.waves[k]) :
             !mem ? 0.0 :
             c == C_LDS || c == C_STS ? b * shared_ways / dev.bw.shared :
-            c == C_LDC ? 1.0 : max(b * coalescing / dev.bw.l1, Float64(K.waves[k]))
+            c == C_LDC ? 1.0 : max(b / dev.bw.l1, Float64(K.waves[k]))
         hv = 0
         (c == C_LDG || c == C_LDL || c == C_ATOM) && haskey(vhits, K.orig[k]) &&
-            (push!(hvs, vhits[K.orig[k]]); hv = length(hvs))
+            (
+                push!(hvs, vhits[K.orig[k]]);
+                push!(hvt, get(vtraffic, K.orig[k], vhits[K.orig[k]]));
+                push!(hrr, get(vreread, K.orig[k], (0.0, 0.0, Int32(0))));
+                hv = length(hvs)
+            )
         l = get(K.clines, K.orig[k], -1)
         ckey = l >= 0 ? -1 - l : 0
         cidx = l >= 0 ? get!(index, ckey, nl1 + length(index) + 1) : 0
@@ -4562,16 +5301,24 @@ function run_sm(K, dev, traces, acts, tmap, W, R, nsim; h, hl, store_dram, coale
                 c in (C_XU, C_SHFL, C_ADU, C_S2R)
             ) &&
             K.dst[k] > 0
+        # a store that L2 combines into full sectors (`Kernel.combine`): its DRAM bytes, and
+        # the partial sectors that no warp completes are read first
+        cb = c == C_STG && !ind && L2_COMBINE[dev.sm] ? get(K.combine, K.orig[k], nothing) :
+             nothing
         ops[k] = Op(c, track, K.dst[k], K.dst2[k], K.src_ptr[k]:(K.src_ptr[k + 1] - 1),
             Int(off[k] ÷ ic.line0), Int(off[k] ÷ ic.line1), ckey, cidx, hv,
-            ind && c == C_STG && K.bytes[k] < 32 ? 32.0f0 : K.partial[k], b, o,
-            ind ? 32.0 : Float64(K.lines[k]))
+            ind && c == C_STG && K.bytes[k] < 32 ? 32.0f0 :
+            cb === nothing ? K.partial[k] : cb[2], b,
+            cb === nothing ? b : 32 * cb[1] * b / max(32 * s, 1.0), o,
+            ind ? 32.0 : Float64(K.lines[k]), get(K.guards, K.orig[k], 0),
+            K.orig[k] in K.bsyncs ? dev.lat.sync : 0.0)
     end
     nsb = max(scoreboards, 1)
     cap0, cap1 = Int(ic.l0 ÷ ic.line0), Int(ic.l1 ÷ ic.line1)
     S = SM(K, traces, acts, zeros(Int, nw), tmap, K.blocks, ops, K.srcs, W, R, nsim, ns,
-        dev.lat.l1, dev.lat.l2, dev.lat.dram, dev.lat.shared, dev.lat.con, h, hl, hvs,
-        store_dram, coalescing,
+        dev.lat.l1, dev.lat.l2, dev.lat.dram, dev.lat.shared, dev.lat.con, dev.lat.guard,
+        h, hl, hvs, hvt, hrr,
+        store_dram,
         icache, hit_levels, scoreboards, l2_bw, dram_bw, lat, occ, occ ./ ns, p1, smu,
         unit, crow, con, conr,
         [
@@ -4584,12 +5331,13 @@ function run_sm(K, dev, traces, acts, tmap, W, R, nsim; h, hl, store_dram, coale
         zeros(3, nw), fill(-Inf, nsb, nw), zeros(UInt8, nsb, nw),
         zeros(UInt32, nsb, nw),
         ones(Int, nw), zeros(Int, nw), zeros(Int, nw), zeros(nw), zeros(nw), zeros(nw),
-        zeros(nw), fill(false, nw), fill(true, nw),
+        zeros(nw), zeros(nw), fill(false, nw), fill(true, nw),
         fill(Ready(Inf, R_IDLE, size(con, 1), 0), nw + 1),
         fill(true, ns), fill(Inf, length(SMUNITS), ns), zeros(length(SMUNITS)), 0.0,
         0.0, zeros(Int, R), zeros(Int, R), zeros(R),
         zeros(R), zeros(length(UNITS)), fill(false, length(UNITS)), Int[],
-        zeros(nk + 1), zeros(Int, nk), Int[], min(R, nsim), 0, 0.0, 0.0, 0.0, 0, 0)
+        zeros(nk + 1), zeros(Int, nk), Int[], min(R, nsim), 0, 0.0, 0.0, 0.0, 0, 0,
+        zeros(nw), zeros(length(REASONS) + 1))
 
     # first-wave start times (NaN once started)
     starts = [slot <= nsim ? (slot - 1) * float(stagger) : NaN for slot in 1:R]
@@ -4659,7 +5407,7 @@ function run_sm(K, dev, traces, acts, tmap, W, R, nsim; h, hl, store_dram, coale
     end
     return (; t_end, t_first = R == nsim ? t_end : S.t_first, stall, busy, phases,
         blocks_done = S.finished, S.block_time, S.warp_time, code_bytes = round(Int, code),
-        S.miss0, S.miss1)
+        S.miss0, S.miss1, S.wstate)
 end
 
 function Base.show(io::IO, ::MIME"text/plain", p::Prediction)
@@ -4676,6 +5424,8 @@ function Base.show(io::IO, ::MIME"text/plain", p::Prediction)
         " KB; instruction-cache misses per warp: L0 ",
         round(Int, p.icache.l0_misses), ", L1 ", round(Int, p.icache.l1_misses))
     println(io, "  scheduler cycles: ", top(p.stalls, ((k, v),) -> "$k $(pct(v))"))
+    println(io, "  warp cycles per issued op: ", round(sum(last, p.warp_cpi); digits = 2),
+        " (", top(p.warp_cpi, ((k, v),) -> "$k $(round(v; digits = 2))"), ")")
     println(io, "  utilization: ", top(p.util, ((k, v),) -> "$k $(pct(v))"))
     println(
         io,

@@ -60,6 +60,15 @@ function copy_kernel(b, a)
     return nothing
 end
 
+function copy4_kernel(b, a, n)
+    i = gid()
+    @inbounds begin
+        x1, x2, x3, x4 = a[i], a[i + n], a[i + 2n], a[i + 3n]
+        b[i], b[i + n], b[i + 2n], b[i + 3n] = x1, x2, x3, x4
+    end
+    return nothing
+end
+
 ex2(x) = ccall("llvm.nvvm.ex2.approx.ftz.f", llvmcall, Float32, (Float32,), x)
 
 function mufu_kernel(a)
@@ -403,13 +412,22 @@ $body
         @test p.cycles_sm ≈ 4 * 2048 * nfp / A100.ops[:FP32][2] rtol = 0.08
         @test stall(p, :pipe_fma) > 0.3 && stall(p, :issue) > 0.45
 
-        # Streaming copy: DRAM-bound at the device bandwidth.
+        # Streaming copy, four independent loads per thread: DRAM-bound at the device
+        # bandwidth.
+        k = kernel(copy4_kernel, Tuple{V32, V32, Int})
+        n = 108 * 2048 * 16
+        p = sim(k; threads = 256, blocks = n ÷ 256, regs = 32)
+        @test p.binding == :dram
+        @test p.time_us - 2 ≈ 32n / (A100.bw.dram * A100.clock_ghz * 1e3) rtol = 0.08
+        @test stall(p, :dram_bandwidth) > 0.4
+        # One load per thread: 64 warps per SM keep 8 KB of loads in flight, less than the
+        # loaded DRAM latency times the bandwidth (Little's law), so the DRAM idles part of
+        # the time.
         k = kernel(copy_kernel, Tuple{V32, V32})
         n = 108 * 2048 * 64
         p = sim(k; threads = 256, blocks = n ÷ 256, regs = 16)
-        @test p.binding == :dram
-        @test p.time_us - 2 ≈ 8n / (A100.bw.dram * A100.clock_ghz * 1e3) rtol = 0.08
-        @test stall(p, :dram_bandwidth) > 0.4
+        t = 8n / (A100.bw.dram * A100.clock_ghz * 1e3)
+        @test t < p.time_us - 2 < 1.25t && stall(p, :dram_bandwidth) > 0.4
 
         # MUFU-heavy: XU-bound (16 results/clk/SM).
         k = kernel(mufu_kernel, Tuple{V32})
@@ -526,18 +544,24 @@ $body
         p = sim(S; threads = 32, blocks = 1, regs = 40, spills = true)
         @test p.counts[:LDL] == V - 40 && stall(p, :wait_LDL) > 0.3 &&
               any(contains("fits L1"), p.notes)
-        # Local memory beyond the L1 capacity hits L2 (unless `local_hits` says otherwise).
-        q = sim(S; threads = 1024, blocks = 108, regs = 40, spills = true)
-        @test any(contains("exceeds L1"), q.notes) &&
-              q.cycles_warp > p.cycles_warp + (A100.lat.l2 - A100.lat.l1)
+        # Local memory beyond the L1 capacity hits L1 for the share that fits (60 words ×
+        # 1024 threads = 240 KiB beside the 192 KiB L1 less the 8 KiB carveout of one
+        # block: 77%), the rest in L2 while the frames of all resident threads (54 SMs: 13
+        # MiB) fit in half the L2 (unless `local_hits` says otherwise); beyond it (108 SMs:
+        # 25 MiB), DRAM serves the share that does not fit.
+        q = sim(S; threads = 1024, blocks = 54, regs = 40, spills = true)
+        @test any(contains("L1 77%, L2 23%, DRAM 0%"), q.notes) &&
+              q.cycles_warp > p.cycles_warp
         @test sim(
             S;
             threads = 1024,
-            blocks = 108,
+            blocks = 54,
             regs = 40,
             spills = true,
             local_hits = L2,
-        ).cycles_warp == q.cycles_warp
+        ).cycles_warp > q.cycles_warp
+        r = sim(S; threads = 1024, blocks = 108, regs = 40, spills = true)
+        @test any(contains("L1 77%, L2 18%, DRAM 5%"), r.notes)
 
         # 64-bit values take two registers; kernel arguments and predicates none.
         D = parse_llvm(
@@ -992,10 +1016,11 @@ $body
         @test sectors(K) == [4, 0, 8, 0] &&
               any(n -> occursin("not a function of the lane", n), K.notes)
         # The footprint drives the L2/DRAM traffic and the LSU time; `coalescing` multiplies
-        # it further.
+        # it further. The double load re-reads the sectors of the float load before it (all
+        # 4 coalesced, 1 of the strided ones): it moves only the others.
         l2(K; kw...) = bound(sim(K; threads = 32, blocks = 108, hits = L2, kw...), :l2)
         Kc, Ks = access("%idx = add i64 %t, 0"), access("%idx = mul i64 %t, 64")
-        @test l2(Ks) / l2(Kc) ≈ (32 + 8 + 32) / (4 + 8 + 4) rtol = 0.01
+        @test l2(Ks) / l2(Kc) ≈ (32 + 7 + 32) / (4 + 4 + 4) rtol = 0.01
         @test l2(Ks; coalescing = 2.0) ≈ 2 * l2(Ks) rtol = 0.01
         @test sectors(spill(Ks, 255)[1]) == sectors(Ks) &&
               sectors(GPUPerfModel.reorder(Ks, A100, 208.0)) == sectors(Ks)
@@ -1043,10 +1068,11 @@ $body
             ) * "\n  store i64 %v4, i64 addrspace(1)* %p\n  ret void\n}",
         )
 
-        # `loaded`: the DRAM latency beyond L2 is 1/(1 - u) times its unloaded value at the
-        # DRAM utilization u of a run at `lat.dram_loaded`, at most that value; the chain's
-        # 1-warp latency bound shows it. A lone warp: the unloaded latency; 2048 threads per
-        # SM: the measured loaded latency; 256: in between.
+        # `loaded`: the DRAM latency is the unloaded one plus `dram_queue` u / (1 - u) at the
+        # run's DRAM utilization u, at most `dram_loaded`, at the fixed point of latency and
+        # utilization; the chain's 1-warp latency bound shows it. A lone warp: the unloaded
+        # latency; 2048 threads per SM (DRAM-bound): `dram_loaded`; 256: in between, on the
+        # law.
         lat(p) = bound(p, :latency)
         q0 = sim(chase; threads = 32, blocks = 1, loaded = false)
         @test lat(sim(chase; threads = 32, blocks = 1)) ≈ lat(q0) atol = 2
@@ -1057,7 +1083,18 @@ $body
         l, u = parse(Int, m[1]), parse(Int, m[2]) / 100
         @test A100.lat.dram < l < A100.lat.dram_loaded
         @test lat(p) - lat(q0) ≈ 4 * (l - A100.lat.dram) atol = 6
-        @test l ≈ A100.lat.l2 + (A100.lat.dram - A100.lat.l2) / (1 - u) rtol = 0.02
+        @test l ≈ A100.lat.dram + A100.lat.dram_queue * u / (1 - u) rtol = 0.05
+        # Validation (A100 Nsight Compute, 12 RRTMGP kernel builds): loads that miss to DRAM
+        # wait 708-1105 cycles at 26-47% of the peak DRAM bandwidth (0.905 of it
+        # achievable); the law gives them within 28% (median 6%).
+        meas = [(0.264, 708), (0.261, 724), (0.308, 786), (0.310, 854), (0.314, 890),
+            (0.329, 853), (0.330, 1022), (0.340, 1105), (0.359, 891), (0.364, 1011),
+            (0.470, 1093), (0.470, 1095)]
+        law(x) = min(A100.lat.dram + A100.lat.dram_queue * x / (1 - x), A100.lat.dram_loaded)
+        errs = [abs(log(law(up / 0.905) / l)) for (up, l) in meas]
+        @test maximum(errs) < log(1.28) && sort(errs)[6] < log(1.06)
+        # Devices without a measured queueing term keep the unloaded latency.
+        @test DEVICES[:sm_70].lat.dram_queue == 0 && DEVICES[:sm_60].lat.dram_queue == 0
 
         # `clock_ghz`: µs of the run's cycles at that SM clock, plus `launch_us` (2 µs) per
         # kernel; the DRAM bandwidth is fixed in bytes/s, so at 1.14 GHz the DRAM moves
@@ -1090,18 +1127,19 @@ $body
               2 * A100.icache.miss1 atol = 4
 
         # SASS local memory: the stack frame is the highest offset off R1 plus the access
-        # size; when the resident threads' frames exceed the L1 beside shared memory, local
-        # loads hit L2.
+        # size; local loads hit L1 for the share of the resident threads' frames that fits
+        # beside shared memory (here 4 MiB of frames beside 184 KiB: 4%), the rest L2.
         F(off) = parse_sass("""
                 /*0000*/                   STL [R1+$off], R2 ;
                 /*0010*/                   LDL R3, [R1+$off] ;
                 /*0020*/                   FADD R4, R3, R3 ;
                 /*0030*/                   STG.E [R6.64], R4 ;
                 /*0040*/                   EXIT ;""")
-        @test F("0x10").frame == 0x14 && F("0x2000").frame == 0x2004
+        @test F("0x10").frame == 0x14 && F("0x20000").frame == 0x20004
         s = sim(F("0x10"); threads = 32, blocks = 1)
-        l = sim(F("0x2000"); threads = 32, blocks = 1)
-        @test any(contains("fits L1"), s.notes) && any(contains("exceeds L1"), l.notes)
+        l = sim(F("0x20000"); threads = 32, blocks = 1)
+        @test any(contains("fits L1"), s.notes) &&
+              any(contains("L1 4%, L2 96%, DRAM 0%"), l.notes)
         @test l.cycles_warp - s.cycles_warp ≈ A100.lat.l2 - A100.lat.l1 atol = 2
     end
 
@@ -1132,10 +1170,17 @@ $body
         @test K63.sectors[mem(K63)] ≈ [4.875, 4.875] && K63.partial[mem(K63)] ≈ [0, 1.75]
         @test K64.sectors[mem(K64)] ≈ [4, 4] && K64.partial[mem(K64)] ≈ [0, 0]
 
-        # A partially written sector is first read from DRAM (read-modify-write): DRAM
-        # traffic per warp (4.875 + 4.875 + 1.75) vs (4 + 4) sectors.
-        dram(K) = bound(sim(K; threads = 64, blocks = 3456), :dram)
-        @test dram(K63) / dram(K64) ≈ 11.5 / 8 rtol = 0.01
+        # The load's boundary sectors (0.875 per warp) are the neighboring warp's, read once
+        # (`Kernel.rereads`). On sm_80 L2 combines the warps' partial writes of a sector
+        # (`Kernel.combine`): a warp access pays for the 128 bytes it writes (thread 63 of a
+        # column writes the next column's first level), and the last sector of the 16 warps,
+        # which none of them completes, is read and written once: DRAM traffic per warp is
+        # (4 + 4 + 2 / 16) vs (4 + 4) sectors. On sm_60 a partially written sector is read
+        # and written per warp access: (4 + 4.875 + 1.75) vs (4 + 4).
+        dram(K; kw...) = bound(sim(K; threads = 64, blocks = 3456, kw...), :dram)
+        @test dram(K63) / dram(K64) ≈ 8.125 / 8 rtol = 0.01
+        P100 = (; device = :sm_60, blocks = 1792)
+        @test dram(K63; P100...) / dram(K64; P100...) ≈ 10.625 / 8 rtol = 0.01
 
         # Libdevice calls are pure: a repeated call with the same arguments in the same or a
         # dominating block reuses the result, a call with constant arguments folds; the
@@ -1670,7 +1715,8 @@ $body
         @test !isempty(K2.alias) && code(K2) - code(K1) <= 4 * 16
 
         # A simulation too long to run in full (beyond SIM_OPS ops) is run at 2 and 4 trips of
-        # the kernel's outermost loop and extrapolated: close to the full run.
+        # the kernel's outermost loop (2 and 6 when lane groups split its branches) and
+        # extrapolated: close to the full run.
         K = parse_llvm("""
             define ptx_kernel void @k(float addrspace(1)* %a, i64 %n) {
             entry:
@@ -1692,11 +1738,13 @@ $body
             }
             declare i32 @llvm.nvvm.read.ptx.sreg.tid.x()""")
         run(n) = sim(K; threads = 256, blocks = 216, trips = Dict("L" => n))
-        p = GPUPerfModel.extrapolate(run(2), run(4), 19, "")
+        us = 1 / (A100.clock_ghz * 1e3)
+        p = GPUPerfModel.extrapolate(run(2), [run(4)], [19], "", us, 2.0)
         @test p.time_us ≈ run(40).time_us rtol = 0.05
         @test p.counts[:LDG] == 40
         # Two trips apart: a branch guessed at 50/50 alternates per trip (here between 64
-        # dependent FMULs and none), which runs of 2 and 3 trips would sample once.
+        # dependent FMULs and none), which runs of 2 and 3 trips would sample once; split by
+        # 2 lane groups (one side alone 1/4 each, both 1/2), its outcomes repeat every 4 trips.
         heavy = join(("  %h$k = fmul float %h$(k - 1), 1.5" for k in 1:64), "\n")
         A = parse_llvm("""
             define ptx_kernel void @k(float addrspace(1)* %a, i64 %n) {
@@ -1723,14 +1771,19 @@ $body
               ret void
             }
             declare i32 @llvm.nvvm.read.ptx.sreg.tid.x()""")
-        akw = (; threads = 256, blocks = 216, trips = Dict("L" => 24))
+        akw = (; threads = 256, blocks = 216, trips = Dict("L" => 24), diverge = 2)
         full = sim(A; akw...)
         ops = GPUPerfModel.SIM_OPS[]
         GPUPerfModel.SIM_OPS[] = 1000
         ext = sim(A; akw...)
         GPUPerfModel.SIM_OPS[] = ops
-        @test any(contains("simulated 2 and 4 trips of loop L"), ext.notes)
+        @test any(contains("simulated 2 and 6 trips of loop L"), ext.notes)
         @test ext.time_us ≈ full.time_us rtol = 0.05
+        GPUPerfModel.SIM_OPS[] = 1000
+        ext = sim(A; Base.structdiff(akw, (; diverge = 0))...)
+        GPUPerfModel.SIM_OPS[] = ops
+        @test any(contains("simulated 2 and 4 trips of loop L"), ext.notes)
+        @test ext.time_us ≈ sim(A; Base.structdiff(akw, (; diverge = 0))...).time_us rtol = 0.05
 
         # A loop unrolled by 2 that tests its induction variable in the header (the latch
         # branches back always) runs its header 16 times; `or` adds the odd offset.
@@ -2024,7 +2077,8 @@ $body
               store float %v, float addrspace(1)* %q, align 4
               ret void""")
         @test K.sectors[mem(K)] == [1, -4, -1]
-        @test l2(K) / l2(K; gather = :scattered) ≈ (1 + 4 + 1) / (1 + 32 + 32) rtol = 0.01
+        # (the index entry is read once for the 16 warps the analysis runs: 1/16 sector)
+        @test l2(K) / l2(K; gather = :scattered) ≈ (1 / 16 + 4 + 1) / (1 / 16 + 32 + 32) rtol = 0.01
 
         # Lanes that read consecutive entries of an index map get consecutive (1-based) indices
         # (an element list): the first varying index of the load's address, also for
@@ -2214,9 +2268,10 @@ $body
         @test l2(K) ≈ l2(K; inner_extent = nothing)
         one = l2(K; inner_extent = 1)
         @test K.extent1[k1][[1, 5]] == (8, 0) && K.extent1[k2][[1, 5]] == (8, 1)
-        # default: 4 + 5 load sectors and a 4-sector store; inner extent 1: 8 (the second
-        # load hits L1) and the store
-        @test one / l2(K) ≈ (8 + 4) / (4 + 5 + 4) rtol = 0.01
+        # default: 4 load sectors (the second load re-reads them and the next warp's first
+        # one: 1/16 sector more over the 16 warps the analysis runs) and a 4-sector store;
+        # inner extent 1: 8 (the second load hits L1) and the store
+        @test one / l2(K) ≈ (8 + 4) / (4 + 1 / 16 + 4) rtol = 0.01
         @test_throws ErrorException sim(K; threads = 256, inner_extent = 2)
 
         # With `inner_extent = 1` a phi that merges forward paths takes each lane's incoming
@@ -2359,5 +2414,659 @@ $body
               ret void
             }""")
         @test K.trips[findfirst(==("h"), K.labels)] == 5
+    end
+
+    @testset "extrapolation: sibling loops add, costs per trip at least 0" begin
+        # Two loops one after the other: beyond SIM_OPS, each is shortened to 2 and 4 trips
+        # once (one simulation per loop, not one per combination of their counts, whose
+        # differences multiply the simulations' noise by the product of the counts) and their
+        # costs per trip add, close to the full run.
+        K = parse_llvm("""
+            define ptx_kernel void @k(float addrspace(1)* %a, i64 %n) {
+            entry:
+              %t = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+              %t64 = zext i32 %t to i64
+              br label %A
+            A:
+              %i = phi i64 [ 0, %entry ], [ %i.next, %A ]
+              %j = add i64 %t64, %i
+              %p = getelementptr inbounds float, float addrspace(1)* %a, i64 %j
+              %v = load float, float addrspace(1)* %p, align 4
+              %w = fmul float %v, 2.0
+              %w2 = fmul float %w, %w
+              store float %w2, float addrspace(1)* %p, align 4
+              %i.next = add i64 %i, 256
+              %c = icmp slt i64 %i.next, %n
+              br i1 %c, label %A, label %B
+            B:
+              %k = phi i64 [ 0, %A ], [ %k.next, %B ]
+              %q = getelementptr inbounds float, float addrspace(1)* %a, i64 %k
+              %u = load float, float addrspace(1)* %q, align 4
+              %x = fadd float %u, 1.0
+              store float %x, float addrspace(1)* %q, align 4
+              %k.next = add i64 %k, 1
+              %d = icmp slt i64 %k.next, %n
+              br i1 %d, label %B, label %done
+            done:
+              ret void
+            }
+            declare i32 @llvm.nvvm.read.ptx.sreg.tid.x()""")
+        kw = (; threads = 256, blocks = 216, trips = Dict("A" => 30, "B" => 20))
+        full = sim(K; kw...)
+        ops = GPUPerfModel.SIM_OPS[]
+        GPUPerfModel.SIM_OPS[] = 1000
+        ext = sim(K; kw...)
+        GPUPerfModel.SIM_OPS[] = ops
+        @test any(contains("simulated 2 and 4 trips of loops A (of 30.0), B (of 20.0)"),
+            ext.notes)
+        @test ext.time_us ≈ full.time_us rtol = 0.05
+        @test ext.counts[:LDG] == full.counts[:LDG] == 50
+        @test simulate(K; kw..., icache = false, extrapolate = false).time_us ≈
+              full.time_us
+        # A longer run that comes out faster (a simulation artifact) adds nothing per trip:
+        # the extrapolation never falls below the shortened run (no negative times).
+        r(a) = sim(K; threads = 256, blocks = 216, trips = Dict("A" => a, "B" => 2))
+        us = 1 / (A100.clock_ghz * 1e3)
+        p = GPUPerfModel.extrapolate(r(4), [r(2)], [1000.0], "", us, 2.0)
+        @test p.time_us ≈ r(4).time_us && p.cycles_sm >= r(4).cycles_sm
+    end
+
+    @testset "SASS: traps, non-returning calls and diverged-warp fallbacks are cold" begin
+        # ptxas lays out-of-line code after the kernel: an error report (a call of a function
+        # that ends in a trap, BPT.TRAP) and, right after that call, the fallback of a
+        # shuffle for a diverged warp (a BRA.DIV target), which branches back into the middle
+        # of the loop. Both are cold, so the loop stays reducible and runs its trips, also in a
+        # listing without labels (as Nsight Compute's source page exports it); the code
+        # after a non-returning call is not its return path.
+        sass = """
+                /*0000*/  S2R R0, SR_TID.X ;
+                /*0010*/  ISETP.GE.U32.AND P0, PT, R0, c[0x0][0x160], PT ;
+                /*0020*/  @P0 BRA 0x00d0 ;
+                /*0030*/  MOV R2, RZ ;
+                /*0040*/  FADD R2, R2, 1 ;
+                /*0050*/  @!P2 BRA.DIV UR4, 0x00f0 ;
+                /*0060*/  SHFL.BFLY PT, R3, R2, 0x1, 0x1f ;
+                /*0070*/  FADD R2, R2, R3 ;
+                /*0080*/  IADD3 R0, R0, 0x1, RZ ;
+                /*0090*/  ISETP.NE.AND P1, PT, R0, 0x10, PT ;
+                /*00a0*/  @P1 BRA 0x0040 ;
+                /*00b0*/  STG.E [R4.64], R2 ;
+                /*00c0*/  EXIT ;
+                /*00d0*/  MOV R20, 0x00f0 ;
+                /*00e0*/  CALL.REL.NOINC 0x0120 ;
+                /*00f0*/  WARPSYNC R6 ;
+                /*0100*/  SHFL.BFLY PT, R3, R2, 0x1, 0x1f ;
+                /*0110*/  BRA 0x0070 ;
+                /*0120*/  STG.E [R8.64], R0 ;
+                /*0130*/  BPT.TRAP 0x1 ;
+                /*0140*/  RET.REL.NODEC R20 0x0 ;"""
+        K = parse_sass(sass)
+        lab(a) = findfirst(==(a), K.labels)
+        @test isempty(K.calls) && K.succs[lab("0x00d0")] == [lab("0x0120")]
+        @test K.probs[1][findfirst(==(lab("0x00d0")), K.succs[1])] == 0.0
+        div = findfirst(b -> lab("0x00f0") in K.succs[b], eachindex(K.blocks))
+        @test K.labels[div] == "0x0040" && length(K.succs[div]) == 2 &&
+              K.probs[div][findfirst(==(lab("0x00f0")), K.succs[div])] == 0.0
+        @test [K.labels[h] for (_, h) in GPUPerfModel.back_edges(K)] == ["0x0040"]
+        t = Dict("0x0040" => 16)
+        n = op_counts(K; dynamic = true, trips = t)
+        @test n[:SHFL] == 16 && n[:STG] == 1 && n[:FP32] == 32
+        p = sim(K; threads = 256, blocks = 108, trips = t)
+        @test p.counts[:SHFL] == 16 && p.time_us > 0
+    end
+
+    @testset "loop exits from probabilities, unswitched zero-trip guards" begin
+        # A loop that `trips` does not name, with probabilities for its exits (e.g. measured
+        # branch counts), runs 1 / P(exit) header runs per entry.
+        K = parse_llvm("""
+            define ptx_kernel void @k(float addrspace(1)* %a, i64 %n) {
+            entry:
+              br label %L
+            L:
+              %i = phi i64 [ 0, %entry ], [ %i.next, %L ]
+              %p = getelementptr inbounds float, float addrspace(1)* %a, i64 %i
+              %v = load float, float addrspace(1)* %p, align 4
+              %i.next = add i64 %i, 1
+              %c = icmp slt i64 %i.next, %n
+              br i1 %c, label %L, label %done
+            done:
+              ret void
+            }""")
+        pr = Dict(("L", "L") => 0.9, ("L", "done") => 0.1)
+        @test op_counts(K; dynamic = true, probs = pr)[:LDG] == 10
+        @test op_counts(K; dynamic = true, probs = pr, trips = Dict("L" => 3))[:LDG] == 3
+        # A zero-trip guard in front of a loop that LLVM unswitched (the test picks between
+        # the loop and a copy that the walk never takes, an edge of probability 0) enters
+        # the loop; so does a guard whose other side runs into the next loop.
+        U = parse_llvm("""
+            define ptx_kernel void @k(float addrspace(1)* %a, i64 %n, i1 %f) {
+            entry:
+              %g = icmp slt i64 %n, 1
+              br i1 %g, label %next, label %pre
+            pre:
+              br i1 %f, label %L.us, label %L, !prof !0
+            L.us:
+              br label %L.us
+            L:
+              %i = phi i64 [ 0, %pre ], [ %i.next, %L ]
+              %p = getelementptr inbounds float, float addrspace(1)* %a, i64 %i
+              %v = load float, float addrspace(1)* %p, align 4
+              %i.next = add i64 %i, 1
+              %c = icmp eq i64 %i.next, %n
+              br i1 %c, label %next, label %L
+            next:
+              br label %M
+            M:
+              %k = phi i64 [ 0, %next ], [ %k.next, %M ]
+              %q = getelementptr inbounds float, float addrspace(1)* %a, i64 %k
+              store float 1.0, float addrspace(1)* %q, align 4
+              %k.next = add i64 %k, 1
+              %d = icmp eq i64 %k.next, %n
+              br i1 %d, label %done, label %M
+            done:
+              ret void
+            }
+            !0 = !{!"branch_weights", i32 0, i32 100}""")
+        t = Dict("L" => 8, "M" => 8, "L.us" => 1)
+        n = op_counts(U; dynamic = true, trips = t)
+        @test n[:LDG] == 8 && n[:STG] == 8
+    end
+
+    @testset "run clock: L2 and DRAM bandwidths in bytes/s; coalescing of global accesses" begin
+        # A profiler locks the SM clock only: an L2-bound kernel (all L2 hits) takes the
+        # same µs at 1.14 GHz as at the device clock, in fewer SM cycles.
+        K = kernel(copy_kernel, Tuple{V32, V32})
+        q(c) = sim(K; threads = 256, blocks = 16384, hits = L2, store_dram = 0.0,
+            clock_ghz = c)
+        @test q(0).binding == :l2 && bound(q(1.14), :l2) < bound(q(0), :l2)
+        @test q(1.14).time_us ≈ q(0).time_us rtol = 0.03
+        # `coalescing` scales global accesses, not local memory (whose lanes' words
+        # interleave): the L2 traffic of local loads stays.
+        F = parse_sass("""
+                /*0000*/  LDL R3, [R1+0x10] ;
+                /*0010*/  FADD R4, R3, R3 ;
+                /*0020*/  STL [R1+0x10], R4 ;
+                /*0030*/  EXIT ;""")
+        lb(c) = bound(sim(F; threads = 1024, blocks = 216, local_hits = L2, coalescing = c),
+            :l2)
+        @test lb(2.0) ≈ lb(1.0)
+    end
+
+    @testset "SASS predicate guards and BSYNC (A100 Nsight warp-state samples)" begin
+        # A predicate that guards an op (a conditional branch, `@P0 IADD3`) is read
+        # `lat.guard` cycles after its producer issued; as an operand (`SEL`) it takes the
+        # producer's dependent latency. One warp of a counted loop: IADD3 -> ISETP -> BRA.
+        loop(use) = parse_sass("""
+                /*0000*/                   MOV R0, RZ ;
+                /*0010*/                   IADD3 R0, R0, 0x1, RZ ;
+                /*0020*/                   ISETP.GE.AND P0, PT, R0, 0x64, PT ;
+                $use
+                /*0040*/              @!P0 BRA 0x10 ;
+                /*0050*/                   EXIT ;""")
+        alu = A100.ops[:IADD][1]
+        per_trip(K) = sim(K; threads = 32, blocks = 1, trips = Dict("0x0010" => 100)).cycles_warp / 100
+        g = per_trip(loop("/*0030*/ SEL R2, R3, R4, P0 ;"))
+        @test g ≈ alu + A100.lat.guard + 1 atol = 1
+        # The guard waits for the producer's issue plus `lat.guard`, not for the ops
+        # between them: a 4-op filler hides only its own issue cycles.
+        F = loop("/*0030*/ FADD R5, R6, R7 ;")
+        @test per_trip(F) ≈ g atol = 1
+        # sm_70 has no separate guard latency (not measured): the SETP latency applies.
+        V100 = DEVICES[:sm_70]
+        q = sim(F; device = :sm_70, threads = 32, blocks = 1,
+            trips = Dict("0x0010" => 100)).cycles_warp / 100
+        @test q ≈ V100.ops[:IADD][1] + V100.ops[:SETP][1] + 1 atol = 1
+        # A guarded non-branch op waits too; one that reads the predicate as an operand does
+        # not wait beyond the SETP latency.
+        st(use) = sim(parse_sass("""
+                /*0000*/                   ISETP.GE.AND P0, PT, R0, 0x64, PT ;
+                /*0010*/                   $use ;
+                /*0020*/                   EXIT ;"""); threads = 32, blocks = 1).cycles_warp
+        @test st("@P0 IADD3 R2, R3, 0x1, RZ") - st("SEL R2, R3, R4, P0") ≈
+              A100.lat.guard - A100.ops[:SETP][1] atol = 1
+        # BSYNC: the warp's next op issues `lat.sync` cycles after it (the convergence
+        # barrier resolves), whatever it depends on.
+        bs(x) = sim(parse_sass("""
+                /*0000*/                   BSSY B0, 0x30 ;
+                /*0010*/                   $x ;
+                /*0020*/                   FADD R2, R3, R4 ;
+                /*0030*/                   EXIT ;"""); threads = 32, blocks = 1).cycles_warp
+        @test bs("BSYNC B0") - bs("NOP") ≈ A100.lat.sync - 1 atol = 1
+        p = sim(parse_sass("""
+                /*0000*/                   BSYNC B0 ;
+                /*0010*/                   FADD R2, R3, R4 ;
+                /*0020*/                   EXIT ;"""); threads = 32, blocks = 1)
+        @test first(p.stalls[findfirst(x -> first(x) != :issue, p.stalls)]) == :wait_BRA
+    end
+
+    @testset "warp states per issued op; DRAM latency of the run" begin
+        # One warp of a dependent FFMA chain: 1 cycle selected, then lat - 1 waiting on FP32.
+        K = kernel(fma_chain, Tuple{V32, Float32, Val{256}})
+        w = Dict(sim(K; threads = 32, blocks = 1, hits = L2).warp_cpi)
+        @test w[:issue] == 1
+        @test w[:wait_FP32] ≈ fp32_lat(A100) - 1 rtol = 0.1
+        # 8 warps per scheduler share its FMA pipe (2 cycles per warp FFMA): beyond its own
+        # latency, a warp waits for the pipe; its cycles per issued op sum to its lifetime
+        # over its ops (greedy-then-oldest: the oldest warps finish first).
+        p = sim(K; threads = 1024, blocks = 108, hits = L2)
+        w = Dict(p.warp_cpi)
+        @test p.binding == :fma && w[:pipe_fma] > w[:wait_FP32] > 2
+        @test sum(values(w)) * sum(values(p.counts)) ≈ p.cycles_warp rtol = 0.08
+        # `dram_latency`: unloaded for a lone warp; an extrapolated run keeps its 2-trip run's.
+        chase = parse_llvm(
+            "define ptx_kernel void @k(i64 addrspace(1)* %p) {\nentry:\n" *
+            "  %v0 = ptrtoint i64 addrspace(1)* %p to i64\n" *
+            "  %a1 = inttoptr i64 %v0 to i64 addrspace(1)*\n" *
+            "  %v1 = load i64, i64 addrspace(1)* %a1\n" *
+            "  store i64 %v1, i64 addrspace(1)* %p\n  ret void\n}",
+        )
+        @test sim(chase; threads = 32, blocks = 1).dram_latency == A100.lat.dram
+        q = sim(chase; threads = 1024, blocks = 216)
+        @test A100.lat.dram < q.dram_latency <= A100.lat.dram_loaded
+        @test occursin("DRAM latency $(round(Int, q.dram_latency))", join(q.notes, " "))
+        # An extrapolated simulation reports the latency of its dominant run.
+        ops = GPUPerfModel.SIM_OPS[]
+        GPUPerfModel.SIM_OPS[] = 1000
+        loop = parse_llvm("""
+            define ptx_kernel void @k(float addrspace(1)* %a, i64 %n) {
+            entry:
+              %t = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+              %t64 = zext i32 %t to i64
+              br label %L
+            L:
+              %i = phi i64 [ 0, %entry ], [ %i.next, %L ]
+              %j = add i64 %t64, %i
+              %p = getelementptr inbounds float, float addrspace(1)* %a, i64 %j
+              %v = load float, float addrspace(1)* %p, align 4
+              store float %v, float addrspace(1)* %p, align 4
+              %i.next = add i64 %i, 256
+              %c = icmp slt i64 %i.next, %n
+              br i1 %c, label %L, label %done
+            done:
+              ret void
+            }
+            declare i32 @llvm.nvvm.read.ptx.sreg.tid.x()""")
+        e = sim(loop; threads = 256, blocks = 216, trips = Dict("L" => 40))
+        GPUPerfModel.SIM_OPS[] = ops
+        @test any(contains("simulated 2 and 4 trips"), e.notes)
+        @test A100.lat.dram < e.dram_latency <= A100.lat.dram_loaded
+    end
+
+    @testset "re-reads within an iteration: L1 hits, merges, LRU capacity" begin
+        # One thread per element: x[i] is read, consumed, and (after a barrier, as LLVM
+        # cannot merge the loads across it) read again; `second` reads another array.
+        reread(between = ""; second = "%p") = parse_llvm("""
+            define ptx_kernel void @k(float addrspace(1)* %x, float addrspace(1)* %y,
+                                      float addrspace(1)* %z) {
+            top:
+              %tid = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+              %t = zext i32 %tid to i64
+              %p = getelementptr inbounds float, float addrspace(1)* %x, i64 %t
+              %a = load float, float addrspace(1)* %p, align 4
+              %q = getelementptr inbounds float, float addrspace(1)* %y, i64 %t
+              store float %a, float addrspace(1)* %q, align 4
+              %o = getelementptr inbounds float, float addrspace(1)* %z, i64 %t
+              $between
+              call void @llvm.nvvm.barrier0()
+              %b = load float, float addrspace(1)* $second, align 4
+              %c = fadd float %a, %b
+              store float %c, float addrspace(1)* %q, align 4
+              ret void
+            }
+            declare i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+            declare void @llvm.nvvm.barrier0()""")
+        K, F = reread(), reread(; second = "%o")
+        ld = findall(==(GPUPerfModel.CID[:LDG]), K.cls)
+        @test !haskey(K.rereads, ld[1]) && isempty(F.rereads)
+        (ns, ds, dm, src) = K.rereads[ld[2]]
+        @test ns == length(ds) == 64 && isempty(dm) && src == ld[1]  # 4 sectors × 16 warps
+        # the re-read moves no bytes (4 load + 4 store sectors per warp instead of 4 + 4 +
+        # 4: the second store rewrites the bytes of the first, which L2 holds) and, its
+        # first read consumed, waits the L1 latency, not a second DRAM latency
+        dram(K; kw...) = bound(sim(K; threads = 128, blocks = 1080, kw...), :dram)
+        @test dram(K) / dram(F) ≈ 8 / 12 rtol = 0.02
+        @test sim(F; threads = 32, blocks = 1).cycles_warp -
+              sim(K; threads = 32, blocks = 1).cycles_warp ≈
+              A100.lat.dram - A100.lat.l1 atol = 30
+        @test any(contains("re-read sectors"), sim(K; threads = 32, blocks = 1).notes)
+        # LRU capacity: 16 floats of z per thread between the reads (64 B per thread) fit
+        # the L1 of one 1024-thread block without shared memory (184 KiB beside the 8 KiB
+        # carveout: 184 B per thread), not beside 160 KiB of it (164 KiB carveout: 28 B),
+        # where the re-read hits L2 (half the L2 over 108 SMs: 190 B per thread).
+        zs = join(("%z$j = getelementptr inbounds float, float addrspace(1)* %o, i64 $(1024j)\n" *
+                   "  %w$j = load float, float addrspace(1)* %z$j, align 4\n" *
+                   "  store float %w$j, float addrspace(1)* %q, align 4" for j in 1:16), "\n  ")
+        Z = reread(zs)
+        notes(shmem) = sim(Z; threads = 1024, blocks = 108, shmem).notes
+        @test any(contains("no L2 traffic for 6%"), notes(0)) &&
+              any(contains("no L2 traffic for 0%"), notes(160 * 1024))
+        # Merges: a stencil's neighbor x[i + 1], read right after x[i], re-reads x[i]'s
+        # sectors and the next warp's first: no bytes of its own, ready with x[i].
+        S2(two) = parse_llvm("""
+            define ptx_kernel void @k(float addrspace(1)* %x, float addrspace(1)* %y) {
+            top:
+              %tid = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+              %t = zext i32 %tid to i64
+              %p = getelementptr inbounds float, float addrspace(1)* %x, i64 %t
+              %a = load float, float addrspace(1)* %p, align 4
+              $(two ? "%t1 = add i64 %t, 1\n  %p1 = getelementptr inbounds float, float addrspace(1)* %x, i64 %t1\n  %b = load float, float addrspace(1)* %p1, align 4\n  %c = fadd float %a, %b" : "%c = fadd float %a, %a")
+              %q = getelementptr inbounds float, float addrspace(1)* %y, i64 %t
+              store float %c, float addrspace(1)* %q, align 4
+              ret void
+            }
+            declare i32 @llvm.nvvm.read.ptx.sreg.tid.x()""")
+        one, two = S2(false), S2(true)
+        @test dram(two) ≈ dram(one) rtol = 0.05
+        @test sim(two; threads = 32, blocks = 1).cycles_warp ≈
+              sim(one; threads = 32, blocks = 1).cycles_warp atol = 12
+    end
+
+    @testset "lane tests through phis of i1 constants; barriers of exited warps" begin
+        # ClimaCore's column loops: `%f = phi i1 [true, ..], [false, ..]` flags the levels a
+        # lane holds; a later branch on it is a lane test, not a 50/50 guess.
+        K = parse_llvm("""
+            define ptx_kernel void @k(float addrspace(1)* %x) {
+            top:
+              %tid = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+              %lev = and i32 %tid, 127
+              %idle = icmp ugt i32 %lev, 78
+              br i1 %idle, label %join, label %load
+            load:
+              %t = zext i32 %tid to i64
+              %p = getelementptr inbounds float, float addrspace(1)* %x, i64 %t
+              %v = load float, float addrspace(1)* %p, align 4
+              br label %join
+            join:
+              %f = phi i1 [ true, %top ], [ false, %load ]
+              call void @llvm.nvvm.barrier0()
+              br i1 %f, label %done, label %work
+            work:
+              %t2 = zext i32 %tid to i64
+              %p2 = getelementptr inbounds float, float addrspace(1)* %x, i64 %t2
+              store float 1.0, float addrspace(1)* %p2, align 4
+              br label %done
+            done:
+              ret void
+            }
+            declare i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+            declare void @llvm.nvvm.barrier0()""")
+        b = findfirst(==("join"), K.labels)
+        @test haskey(K.wsplit, b) && K.wsplit[b][1][1:4] == [2, 2, 3, 1]
+        p = sim(K; threads = 128, blocks = 1)
+        @test !any(contains("uniform branch"), p.notes)
+        # Warps that exit before a barrier no longer count at it (sm_70+): warp 1 passes the
+        # barrier when warp 2 exits (the simulation used to stop with "deadlock").
+        E = parse_llvm("""
+            define ptx_kernel void @k(float addrspace(1)* %x) {
+            top:
+              %tid = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+              %c = icmp ult i32 %tid, 32
+              br i1 %c, label %work, label %out
+            work:
+              call void @llvm.nvvm.barrier0()
+              %t = zext i32 %tid to i64
+              %p = getelementptr inbounds float, float addrspace(1)* %x, i64 %t
+              store float 1.0, float addrspace(1)* %p, align 4
+              ret void
+            out:
+              ret void
+            }
+            declare i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+            declare void @llvm.nvvm.barrier0()""")
+        @test isfinite(sim(E; threads = 64, blocks = 1).cycles_warp)
+    end
+
+    @testset "shared-memory carveout; data-dependent divergence (`diverge`)" begin
+        # The driver picks the smallest carveout that holds the resident blocks' shared
+        # memory with its 1 KiB reservation per block (A100 Nsight Compute: 12, 9 and 16
+        # blocks of 9.47 KB take 132, 100 and 164 KiB); the L1 keeps the rest of 192 KiB.
+        room(R, sh) = GPUPerfModel.l1_room(A100, R, sh)
+        @test room(12, 9472) == 196608 - 132 * 1024 && room(9, 9472) == 196608 - 100 * 1024 &&
+              room(16, 9472) == 196608 - 164 * 1024 && room(1, 0) == 196608 - 8 * 1024
+        @test GPUPerfModel.l1_room(DEVICES[:sm_60], 8, 8192) == DEVICES[:sm_60].l1_bytes
+        # A branch on loaded data: one side per visit by default (the warps' lanes agree),
+        # both with `diverge = true` (they disagree: SIMT runs both, half the lanes each); with
+        # 2 lane groups the first visit runs both (1/2, the largest share).
+        K = parse_llvm("""
+            define ptx_kernel void @k(float addrspace(1)* %x) {
+            top:
+              %tid = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+              %t = zext i32 %tid to i64
+              %p = getelementptr inbounds float, float addrspace(1)* %x, i64 %t
+              %v = load float, float addrspace(1)* %p, align 4
+              %c = fcmp ogt float %v, 0.0
+              br i1 %c, label %a, label %b
+            a:
+              %a1 = fmul float %v, 2.0
+              %a2 = fmul float %a1, %a1
+              %a3 = fmul float %a2, %a1
+              br label %j
+            b:
+              %b1 = fadd float %v, 1.0
+              br label %j
+            j:
+              %r = phi float [ %a3, %a ], [ %b1, %b ]
+              store float %r, float addrspace(1)* %p, align 4
+              ret void
+            }
+            declare i32 @llvm.nvvm.read.ptx.sreg.tid.x()""")
+        @test op_counts(K; dynamic = true)[:FP32] in (1, 3) &&
+              op_counts(K; dynamic = true, diverge = 2)[:FP32] == 4 &&
+              op_counts(K; dynamic = true, diverge = true)[:FP32] == 4
+        p = sim(K; threads = 32, blocks = 1, diverge = true)
+        @test p.counts[:FP32] == 4 && any(contains("split the lanes of warps always"), p.notes)
+    end
+
+    @testset "SIMT lane groups; reconvergence over warm edges; joins" begin
+        tid = "declare i32 @llvm.nvvm.read.ptx.sreg.tid.x()"
+        # A data-dependent branch (3 FMUL or 1 FADD) in a loop of 16 trips: one side per visit
+        # by default (2 FP32 ops per visit); with `diverge = 2` the lanes of a warp agree in 2
+        # independent groups, so a visit runs side a alone with P = 1/2^2, side b alone 1/4
+        # and both 1/2 (SIMT): 3/4 + 1/4 + 2 * 4 / 4 = 3; both (4) with `true`, and 4 groups:
+        # 3/16 + 1/16 + 4 * 7/8 = 3.75.
+        K = parse_llvm("""
+            define ptx_kernel void @k(float addrspace(1)* %x) {
+            entry:
+              %tid = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+              %t = zext i32 %tid to i64
+              br label %L
+            L:
+              %i = phi i64 [ 0, %entry ], [ %i1, %j ]
+              %s = add i64 %t, %i
+              %p = getelementptr inbounds float, float addrspace(1)* %x, i64 %s
+              %v = load float, float addrspace(1)* %p, align 4
+              %c = fcmp ogt float %v, 0.0
+              br i1 %c, label %a, label %b
+            a:
+              %a1 = fmul float %v, 2.0
+              %a2 = fmul float %a1, %a1
+              %a3 = fmul float %a2, %a1
+              br label %j
+            b:
+              %b1 = fadd float %v, 1.0
+              br label %j
+            j:
+              %r = phi float [ %a3, %a ], [ %b1, %b ]
+              store float %r, float addrspace(1)* %p, align 4
+              %i1 = add i64 %i, 1
+              %e = icmp eq i64 %i1, 16
+              br i1 %e, label %done, label %L
+            done:
+              ret void
+            }
+            $tid""")
+        fp(; kw...) = op_counts(K; dynamic = true, kw...)[:FP32]
+        @test fp(diverge = 2) == 48 && fp() == 32 && fp(diverge = true) == 64 &&
+              fp(diverge = 4) == 60
+        @test_throws ErrorException fp(diverge = 0.5)
+        notes = String[]
+        GPUPerfModel.walk(K; notes, diverge = 2)
+        @test any(contains("split the lanes of warps unless all 2 lane groups agree"), notes) &&
+              any(contains("uniform branch probabilities"), notes)
+        # on a visit that runs both sides, each side's lanes move only their share of data
+        acts = Float32[]
+        tr = GPUPerfModel.walk(K; active = acts, diverge = 2)
+        @test minimum(acts) == 0.5f0 && count(==(0.5f0), acts) == 2 * 8
+
+        # An error check on one side (a branch into `unreachable`) does not keep the lanes
+        # apart: no warp takes it, so the sides rejoin at the join block.
+        K = parse_llvm("""
+            define ptx_kernel void @k(float addrspace(1)* %x) {
+            top:
+              %tid = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+              %t = zext i32 %tid to i64
+              %p = getelementptr inbounds float, float addrspace(1)* %x, i64 %t
+              %v = load float, float addrspace(1)* %p, align 4
+              %c = fcmp ogt float %v, 0.0
+              br i1 %c, label %a, label %b
+            a:
+              %a1 = fmul float %v, 2.0
+              %bad = fcmp uno float %a1, 0.0
+              br i1 %bad, label %trap, label %ok
+            trap:
+              call void @llvm.trap()
+              unreachable
+            ok:
+              %a2 = fmul float %a1, %a1
+              br label %j
+            b:
+              %b1 = fadd float %v, 1.0
+              br label %j
+            j:
+              %r = phi float [ %a2, %ok ], [ %b1, %b ]
+              store float %r, float addrspace(1)* %p, align 4
+              ret void
+            }
+            $tid
+            declare void @llvm.trap()""")
+        at(l) = findfirst(==(l), K.labels)
+        @test get(K.dmerges, at("top"), 0) == at("j")
+        @test op_counts(K; dynamic = true, diverge = true)[:FP32] == 3
+
+        # Joins: the lanes of side b that reach block x, which side a already ran, run it
+        # with side a's lanes (x runs once per visit, not once per path).
+        K = parse_llvm("""
+            define ptx_kernel void @k(float addrspace(1)* %x) {
+            top:
+              %tid = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+              %t = zext i32 %tid to i64
+              %p = getelementptr inbounds float, float addrspace(1)* %x, i64 %t
+              %v = load float, float addrspace(1)* %p, align 4
+              %c = fcmp ogt float %v, 0.0
+              br i1 %c, label %a, label %b
+            a:
+              %a1 = fadd float %v, 1.0
+              br label %x
+            b:
+              %c2 = fcmp ogt float %v, 1.0
+              br i1 %c2, label %x, label %j
+            x:
+              %x0 = phi float [ %a1, %a ], [ %v, %b ]
+              %x1 = fmul float %x0, %x0
+              %x2 = fmul float %x1, %x0
+              %x3 = fmul float %x2, %x0
+              br label %j
+            j:
+              %r = phi float [ %x3, %x ], [ %v, %b ]
+              store float %r, float addrspace(1)* %p, align 4
+              ret void
+            }
+            $tid""")
+        @test op_counts(K; dynamic = true, diverge = true)[:FP32] == 1 + 3
+
+        # A loop that a divergent side enters runs its trips on every entry (4 FMULs in each
+        # of 2 outer trips).
+        K = parse_llvm("""
+            define ptx_kernel void @k(float addrspace(1)* %x) {
+            entry:
+              %tid = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+              %t = zext i32 %tid to i64
+              br label %O
+            O:
+              %o = phi i64 [ 0, %entry ], [ %o1, %J ]
+              %s = add i64 %t, %o
+              %p = getelementptr inbounds float, float addrspace(1)* %x, i64 %s
+              %v = load float, float addrspace(1)* %p, align 4
+              %c = fcmp ogt float %v, 0.0
+              br i1 %c, label %H, label %J
+            H:
+              %k = phi i64 [ 0, %O ], [ %k1, %H ]
+              %w = phi float [ %v, %O ], [ %w1, %H ]
+              %w1 = fmul float %w, 2.0
+              %k1 = add i64 %k, 1
+              %e = icmp eq i64 %k1, 4
+              br i1 %e, label %J, label %H
+            J:
+              %r = phi float [ %v, %O ], [ %w1, %H ]
+              store float %r, float addrspace(1)* %p, align 4
+              %o1 = add i64 %o, 1
+              %oe = icmp eq i64 %o1, 2
+              br i1 %oe, label %done, label %O
+            done:
+              ret void
+            }
+            $tid""")
+        @test op_counts(K; dynamic = true, diverge = true)[:FP32] == 2 * 4
+    end
+    @testset "L2 write combining of partially written sectors" begin
+        # Lane l of warp w stores x[16l + w] (64 B apart): each warp access writes 4 bytes of
+        # 32 sectors, and the 16 warps of the block fill those sectors (8 warps each). On
+        # sm_80 L2 keeps the written bytes, so DRAM receives each sector once (4 per warp
+        # access) and reads none first; without the other warps' bytes (x[16l]: every warp
+        # writes the same words) each warp access reads and writes its 32 partial sectors,
+        # as on sm_60 in either case.
+        store(idx) = parse_llvm("""
+            define ptx_kernel void @k(float addrspace(1)* %x) {
+            top:
+              %tid = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+              %lane = and i32 %tid, 31
+              %w = lshr i32 %tid, 5
+              %l16 = shl i32 %lane, 4
+              $idx
+              %i = zext i32 %ix to i64
+              %p = getelementptr inbounds float, float addrspace(1)* %x, i64 %i
+              store float 1.0, float addrspace(1)* %p, align 4
+              ret void
+            }
+            declare i32 @llvm.nvvm.read.ptx.sreg.tid.x()""")
+        A = store("%ix = add i32 %l16, %w")
+        B = store("%ix = add i32 %l16, 0")
+        st(K) = findfirst(==(GPUPerfModel.CID[:STG]), K.cls)
+        @test A.sectors[st(A)] == 32 && A.partial[st(A)] == 32
+        @test A.combine[st(A)] == (4.0f0, 0.0f0)
+        @test !haskey(B.combine, st(B))
+        dram(K; kw...) = bound(sim(K; threads = 512, blocks = 108 * 4 * 16, kw...), :dram)
+        @test dram(A) / dram(B) ≈ 4 / (32 + 32) rtol = 0.02
+        P100 = (; device = :sm_60, blocks = 56 * 4 * 16)
+        @test dram(A; P100...) / dram(B; P100...) ≈ 1 rtol = 0.02
+
+        # Stores on either side of a branch on loaded data write the same sectors, and one
+        # side runs: each pays its sectors in full (no entry). Stores that rewrite the bytes
+        # that a store of a dominating block wrote pay nothing (L2 holds them).
+        branch(head) = parse_llvm("""
+            define ptx_kernel void @k(float addrspace(1)* %x, float addrspace(1)* %f) {
+            top:
+              %tid = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+              %t = zext i32 %tid to i64
+              %p = getelementptr inbounds float, float addrspace(1)* %x, i64 %t
+              $head
+              %v = load float, float addrspace(1)* %f, align 4
+              %c = fcmp olt float %v, 0.0
+              br i1 %c, label %a, label %b
+            a:
+              store float 1.0, float addrspace(1)* %p, align 4
+              br label %e
+            b:
+              store float 2.0, float addrspace(1)* %p, align 4
+              br label %e
+            e:
+              ret void
+            }
+            declare i32 @llvm.nvvm.read.ptx.sreg.tid.x()""")
+        C = branch("")
+        @test isempty(C.combine)
+        D = branch("store float 3.0, float addrspace(1)* %p, align 4")
+        sd = findall(==(GPUPerfModel.CID[:STG]), D.cls)
+        @test !haskey(D.combine, sd[1]) && D.combine[sd[2]] == D.combine[sd[3]] == (0.0f0, 0.0f0)
     end
 end

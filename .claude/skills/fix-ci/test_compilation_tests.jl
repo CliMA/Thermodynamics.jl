@@ -9,6 +9,10 @@ using .TestCompilation: CompilationTestFailure, Finding, IssueStageReport, JETSt
 
 const FT = Float64
 
+# JET analysis over CUDA's device method table needs JET's `ReportPass`, which JET 0.10+
+# (Julia 1.12+) does not have; there, the `:kernel` stage only runs IR validation.
+const DEVICE_JET = isdefined(JET, :ReportPass)
+
 # Stable on every stage: no indexing (scalar indexing of host CuArrays is
 # dynamic in GPUArraysCore), no throw paths with runtime-computed arguments.
 check_length(a) = (length(a) == typemax(Int) && error("too long"); nothing)
@@ -31,8 +35,9 @@ unstable_getindex(r) = (r[] + 1; nothing)
 # CUDA.jl frames, which the `:host` stage ignores by default.
 derived_view(array) = (isempty(view(array, 1:2)); nothing)
 
-# The hidden value type makes fill! dispatch dynamically in the kernel body.
-hidden_value_fill!(a, v) = (fill!(a, Base.inferencebarrier(v)); nothing)
+# The hidden callee makes the call to fill! dynamic in the kernel body (Julia 1.13 sees
+# through a barrier on a value of concrete type, but not one on the callee).
+hidden_fill!(a, v) = (Base.inferencebarrier(fill!)(a, v); nothing)
 
 # A struct with an array field but no adapt rule: the array survives
 # adaptation, which would be an illegal host pointer inside a kernel.
@@ -96,6 +101,25 @@ function failing_reports(f, args; kwargs...)
     return reports
 end
 
+# Run `f()` with `testset` as the current test set, printing nothing. On Julia 1.13+, the
+# current test set and the print setting are ScopedValues (`CURRENT_TESTSET`).
+function in_quiet_testset(f, testset)
+    isdefined(Test, :CURRENT_TESTSET) && return Base.ScopedValues.with(
+        f,
+        Test.CURRENT_TESTSET => testset,
+        Test.TESTSET_PRINT_ENABLE => false,
+    )
+    old_print_enable = Test.TESTSET_PRINT_ENABLE[]
+    Test.TESTSET_PRINT_ENABLE[] = false
+    Test.push_testset(testset)
+    try
+        return f()
+    finally
+        Test.pop_testset()
+        Test.TESTSET_PRINT_ENABLE[] = old_print_enable
+    end
+end
+
 @testset "TestCompilation" begin
     @testset "all stages pass for a stable call" begin
         check_passes(check_length, (zeros(FT, 4),))
@@ -115,15 +139,21 @@ end
     @testset "host stage catches CuArray-only instability" begin
         array = zeros(FT, 4)
         check_passes(derived_view, (array,); stages = (:cpu,), host_ignored_modules = ())
-        reports = failing_reports(
-            derived_view,
-            (array,);
-            stages = (:host,),
-            host_ignored_modules = (),
-        )
-        @test all(r -> r.stage == :host, reports)
-        # The default ignored modules hide the CUDA-internal instability.
-        check_passes(derived_view, (array,); stages = (:host,))
+        # Versions of CUDA.jl whose views of CuArrays are inferrable have no such instability.
+        view_type = Core.Compiler.return_type(view, Tuple{host_cuarray(FT, 1), UnitRange{Int}})
+        if isconcretetype(view_type)
+            check_passes(derived_view, (array,); stages = (:host,), host_ignored_modules = ())
+        else
+            reports = failing_reports(
+                derived_view,
+                (array,);
+                stages = (:host,),
+                host_ignored_modules = (),
+            )
+            @test all(r -> r.stage == :host, reports)
+            # The default ignored modules hide the CUDA-internal instability.
+            check_passes(derived_view, (array,); stages = (:host,))
+        end
     end
 
     @testset "host types are computed by Adapt inference" begin
@@ -161,7 +191,7 @@ end
 
     @testset "kernel stage catches device-incompatible calls" begin
         args = (zeros(FT, 4), one(FT))
-        reports = failing_reports(hidden_value_fill!, args; stages = (:kernel,))
+        reports = failing_reports(hidden_fill!, args; stages = (:kernel,))
         @test all(r -> r.stage == :kernel, reports)
         messages = sprint.(show, reports)
         # NOTE: `occursin(x)` curries the haystack, not the needle.
@@ -171,7 +201,9 @@ end
 
     @testset "kernel stage reports calls with no applicable method" begin
         reports = failing_reports(no_method_call, (one(FT),); stages = (:kernel,))
-        @test any(r -> occursin("only_float32", sprint(show, r)), reports)
+        # IR validation alone reports the thrown MethodError, but not the missing method.
+        expected = DEVICE_JET ? "only_float32" : "throw_methoderror"
+        @test any(r -> occursin(expected, sprint(show, r)), reports)
     end
 
     @testset "pointer stage catches arrays that Adapt leaves on the host" begin
@@ -235,7 +267,7 @@ end
         # The failures are attributed to the extracted kernel, not the host.
         @test any(l -> occursin("kernel 1", l), labels)
         @test any(l -> occursin("IR validation", l), labels)
-        @test any(l -> occursin("device method table", l), labels)
+        @test any(l -> occursin("device method table", l), labels) == DEVICE_JET
     end
 
     @testset "llvm_types stage" begin
@@ -293,17 +325,9 @@ end
         @test occursin("\e[", color_str) # color codes when supported
 
         # A failing @test_compilation records one organized report.
-        old_print_enable = Test.TESTSET_PRINT_ENABLE[]
-        Test.TESTSET_PRINT_ENABLE[] = false
         inner_testset = Test.DefaultTestSet("inner")
-        Test.push_testset(inner_testset)
-        local testres
-        try
-            testres =
-                @test_compilation stages = (:cpu,) unstable_getindex(Ref{Any}(1))
-        finally
-            Test.pop_testset()
-            Test.TESTSET_PRINT_ENABLE[] = old_print_enable
+        testres = in_quiet_testset(inner_testset) do
+            @test_compilation stages = (:cpu,) unstable_getindex(Ref{Any}(1))
         end
         @test testres isa CompilationTestFailure
         @test length(inner_testset.results) == 1
@@ -316,11 +340,8 @@ end
 
         # A passing @test_compilation records a Pass.
         pass_testset = Test.DefaultTestSet("inner pass")
-        Test.push_testset(pass_testset)
-        try
+        in_quiet_testset(pass_testset) do
             @test_compilation stages = (:cpu,) check_length(zeros(FT, 2))
-        finally
-            Test.pop_testset()
         end
         @test pass_testset.n_passed == 1
     end
@@ -372,7 +393,7 @@ else
 
             @testset "kernel stage catches device-incompatible calls" begin
                 reports = failing_reports(
-                    hidden_value_fill!,
+                    hidden_fill!,
                     (data, one(FT));
                     stages = (:kernel,),
                 )
