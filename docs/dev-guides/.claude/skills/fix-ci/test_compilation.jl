@@ -108,6 +108,9 @@ module TestCompilation
 
 import Adapt
 import CUDA
+# CUDA.jl 6 keeps its compiler interface (GPUCompiler, CUDACompilerParams, method_table)
+# in the CUDACore subpackage; earlier versions define it in CUDA itself.
+const CUDA_CORE = parentmodule(CUDA.cufunction)
 import JET
 import Test
 
@@ -115,7 +118,7 @@ const CC = Core.Compiler
 # NOTE: not named `GC`: `CUDA.@cuda` expands to an unhygienic `GC.@preserve`,
 # so code that uses both this module and `CUDA.@cuda` must not shadow
 # `Base.GC` with `GPUCompiler`.
-const GPUC = CUDA.GPUCompiler
+const GPUC = CUDA_CORE.GPUCompiler
 
 const DEFAULT_STAGES = (:cpu, :host, :kernel, :pointers, :llvm_types)
 const DEFAULT_STAGES_DOC = "(:cpu, :host, :kernel, :pointers, :llvm_types)"
@@ -215,6 +218,7 @@ there would hide genuine kernel problems.
 """
 default_host_ignored_modules() = (
     JET.AnyFrameModule(CUDA),
+    JET.AnyFrameModule(CUDA_CORE),
     JET.AnyFrameModule(GPUC),
     JET.AnyFrameModule(Adapt),
     JET.AnyFrameModule(Base.Threads),
@@ -315,15 +319,26 @@ kernel_arguments(args) =
 # every kernel body looks like dead code. This report pass behaves identically
 # to JET's OptAnalysisPass but routes inference through CUDA's device method
 # table (and gets its own analysis cache, since JET caches per report pass).
+# JET 0.10 and later (Julia 1.12+) have no report passes, so the device-table analysis
+# below is defined only for JET 0.9, and `add_jet_report!` skips the device JET stage on
+# later versions (the `:kernel` stage still validates the compiled device IR).
+@static if isdefined(JET, :ReportPass)
 struct DeviceOptPass <: JET.ReportPass end
 (::DeviceOptPass)(T::Type{<:JET.InferenceErrorReport}, args...) =
     JET.OptAnalysisPass()(T, args...)
 method_table_for(::JET.OptAnalysisPass, world::UInt) =
     CC.InternalMethodTable(world)
 method_table_for(::DeviceOptPass, world::UInt) =
-    GPUC.get_method_table_view(world, CUDA.method_table)
+    GPUC.get_method_table_view(world, CUDA_CORE.method_table)
+# JET re-exports the inference world only in some versions; Core.Compiler defines it
+# since Julia 1.11 (earlier versions use the world counter of the interpreter).
+inference_world(analyzer) =
+    isdefined(JET, :get_inference_world) ? JET.get_inference_world(analyzer) :
+    isdefined(CC, :get_inference_world) ? CC.get_inference_world(analyzer) :
+    CC.get_world_counter(analyzer)
 CC.method_table(analyzer::JET.OptAnalyzer) =
-    method_table_for(JET.ReportPass(analyzer), JET.get_inference_world(analyzer))
+    method_table_for(JET.ReportPass(analyzer), inference_world(analyzer))
+end
 
 # Known false positive of the overlay-table pass: inference under an overlay
 # method table does not concrete-fold `eltype(::Type{<:NamedTuple})` inside the
@@ -364,6 +379,7 @@ function is_device_kwargs_eltype_fold_miss(report)
 end
 
 function add_jet_report!(reports, stage, label, sig; device = false, jetconfigs...)
+    device && !isdefined(JET, :ReportPass) && return reports
     result =
         device ?
         JET.report_opt(sig; report_pass = DeviceOptPass(), jetconfigs...) :
@@ -378,6 +394,14 @@ end
 
 const PTX_CAP = v"7.0"
 const PTX_ISA = v"7.8"
+# CUDA.jl 6 (CUDACore) names the compute capability `sm`, an `SMVersion`; earlier
+# versions name it `cap`, a `VersionNumber`.
+cuda_compiler_params() =
+    hasfield(CUDA_CORE.CUDACompilerParams, :sm) ?
+    CUDA_CORE.CUDACompilerParams(;
+        sm = CUDA_CORE.SMVersion(PTX_CAP.major, PTX_CAP.minor),
+        ptx = PTX_ISA,
+    ) : CUDA_CORE.CUDACompilerParams(; cap = PTX_CAP, ptx = PTX_ISA)
 
 # Missing symbols that only resolve during a real kernel launch: libdevice
 # math functions, GPU runtime helpers, and the kernel state intrinsic.
@@ -402,7 +426,7 @@ end
 function ir_findings(sig::Type{<:Tuple})
     config = GPUC.CompilerConfig(
         GPUC.PTXCompilerTarget(; cap = PTX_CAP, ptx = PTX_ISA),
-        CUDA.CUDACompilerParams(; cap = PTX_CAP, ptx = PTX_ISA);
+        cuda_compiler_params();
         kernel = true,
         libraries = false,
         always_inline = true,
@@ -463,6 +487,19 @@ is_resolved(site::KernelLaunchSite) =
 kernel_signature(site::KernelLaunchSite) =
     Tuple{site.kernel_type, site.arg_types.parameters...}
 
+# The `MethodInstance` that an `:invoke` statement calls, or `nothing`. Julia 1.12 and
+# later store a `CodeInstance` there (whose `def` is the `MethodInstance`, or an
+# `ABIOverride` wrapping it); earlier versions store the `MethodInstance` itself.
+function invoked_method_instance(stmt)
+    target = stmt.args[1]
+    target isa Core.MethodInstance && return target
+    isdefined(Core, :CodeInstance) && target isa Core.CodeInstance || return nothing
+    def = target.def
+    def isa Core.MethodInstance && return def
+    inner = isdefined(def, :def) ? getfield(def, :def) : nothing
+    return inner isa Core.MethodInstance ? inner : nothing
+end
+
 # `MethodInstance.def` is a `Module` for top-level thunks and a `Method`
 # otherwise.
 definition_module(mi::Core.MethodInstance) =
@@ -471,11 +508,23 @@ definition_module(mi::Core.MethodInstance) =
 # Best effort: the statement's own location, else the nearest preceding one,
 # else the enclosing method definition (optimization can drop locations, and
 # Julia versions differ in how `CodeInfo` stores them).
+# The location of a statement in the method itself, not in the callees inlined into it. On
+# Julia 1.12+, line information is in `debuginfo`, whose first frame of a statement is in the
+# method; earlier versions chain inlined frames to it through `inlined_at`. Either is only
+# present in IR requested with `debuginfo = :source`.
 statement_location(code_info, i) =
     try
-        j = findprev(!=(0), code_info.codelocs, i)
-        entry = code_info.linetable[isnothing(j) ? 1 : code_info.codelocs[j]]
-        string(entry.file, ':', entry.line)
+        if hasfield(typeof(code_info), :debuginfo)
+            stack = Base.IRShow.buildLineInfoNode(code_info.debuginfo, nothing, i)
+            isempty(stack) ? nothing : string(stack[1].file, ':', stack[1].line)
+        else
+            j = findprev(!=(0), code_info.codelocs, i)
+            entry = code_info.linetable[isnothing(j) ? 1 : code_info.codelocs[j]]
+            while entry.inlined_at != 0
+                entry = code_info.linetable[entry.inlined_at]
+            end
+            string(entry.file, ':', entry.line)
+        end
     catch
         nothing
     end
@@ -513,6 +562,33 @@ function match_cufunction(specTypes)
         CC.isconstType(P) && P.parameters[1] isa Type ? P.parameters[1] : nothing
     end
     return F, TT
+end
+
+# CUDA.jl 6 also compiles a kernel from a `KernelCall` (`CUDA.kernel_compile(call)`, as
+# ClimaCore's launch wrappers do), whose converted kernel function and arguments are its
+# `f` and `arguments` fields; a launch is read from any `KernelCall` among the argument
+# types of a call.
+function match_kernel_call(specTypes)
+    specTypes isa DataType || return nothing
+    for C in specTypes.parameters
+        C isa DataType && nameof(C) === :KernelCall && hasfield(C, :f) &&
+            hasfield(C, :arguments) || continue
+        A = fieldtype(C, :arguments)
+        return fieldtype(C, :f), A <: Tuple ? Tuple{fieldtypes(A)...} : nothing
+    end
+    return nothing
+end
+
+# CUDA.jl 6 inlines `cufunction` into the launch, which then passes the kernel to the
+# compiler cache untyped; the `HostKernel{F, TT}` that the launch constructs from the
+# result still names the kernel function type and the converted argument types.
+function match_host_kernel(code_info, stmt)
+    isempty(stmt.args) && return nothing
+    K = constant_type(code_info, stmt.args[1])
+    (K isa DataType && nameof(K) === :HostKernel && length(K.parameters) == 2) ||
+        return nothing
+    (F, TT) = K.parameters
+    return F isa Type && TT isa Type ? (F, TT) : nothing
 end
 
 function match_cufunction_call(code_info, stmt)
@@ -555,7 +631,7 @@ function extract_kernel_launches(
         (visits += 1) > max_visits && break
         (signature, depth) = popfirst!(queue)
         code_infos = try
-            Base.code_typed_by_type(signature; optimize = true)
+            Base.code_typed_by_type(signature; optimize = true, debuginfo = :source)
         catch
             continue # uninferrable or ambiguous signatures have no host IR
         end
@@ -563,9 +639,14 @@ function extract_kernel_launches(
         code_info = code_infos[1][1]
         code_info isa Core.CodeInfo || continue
         for (i, stmt) in enumerate(code_info.code)
-            if Meta.isexpr(stmt, :invoke) && stmt.args[1] isa Core.MethodInstance
-                callee = stmt.args[1]
-                match = match_cufunction(callee.specTypes)
+            callee =
+                Meta.isexpr(stmt, :invoke) ? invoked_method_instance(stmt) : nothing
+            if !isnothing(callee)
+                match = something(
+                    match_cufunction(callee.specTypes),
+                    match_kernel_call(callee.specTypes),
+                    Some(nothing),
+                )
                 if isnothing(match)
                     if depth < max_depth &&
                        Base.moduleroot(definition_module(callee)) !== Core &&
@@ -577,7 +658,18 @@ function extract_kernel_launches(
                     continue
                 end
             elseif Meta.isexpr(stmt, :call)
-                match = match_cufunction_call(code_info, stmt)
+                match = something(
+                    match_cufunction_call(code_info, stmt),
+                    match_kernel_call(
+                        Tuple{map(stmt.args) do arg
+                            CC.widenconst(argument_lattice_type(code_info, arg))
+                        end...},
+                    ),
+                    Some(nothing),
+                )
+                isnothing(match) && continue
+            elseif Meta.isexpr(stmt, :new)
+                match = match_host_kernel(code_info, stmt)
                 isnothing(match) && continue
             else
                 continue
